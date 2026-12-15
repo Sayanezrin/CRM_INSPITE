@@ -91,6 +91,7 @@ function createModels(connection) {
   const portalStateSchema = new mongoose.Schema({
     _id: String,
     dataJson: String,
+    revision: Number,
     savedAt: Date
   }, { collection: portalCollectionName, versionKey: false, strict: false });
 
@@ -254,7 +255,18 @@ function createModels(connection) {
     updatedAt: Date
   }, { collection: "pushSubscriptions", versionKey: false, strict: false });
 
+  // Receipts and ID scans that were uploaded without cloud storage. Kept out of
+  // the shared portal document so it stays small; the id is a hash of the file.
+  const portalFileSchema = new mongoose.Schema({
+    fileId: { type: String, index: true, unique: true },
+    name: String,
+    type: String,
+    dataUrl: String,
+    createdAt: { type: Date, index: true }
+  }, { collection: "portalFiles", versionKey: false, strict: false });
+
   return {
+    PortalFile: connection.model("PortalFile", portalFileSchema),
     PortalState: connection.model("PortalState", portalStateSchema),
     PortalUser: connection.model("PortalUser", portalUserSchema),
     TimeLog: connection.model("TimeLog", timeLogSchema),
@@ -310,10 +322,17 @@ export async function getModels() {
   return modelsPromise;
 }
 
+// Returns null only when MongoDB is not configured at all (local JSON mode).
+// When MongoDB is configured but unreachable, callers get a 503 error instead
+// of silently falling back to a local file that would diverge from MongoDB.
 export async function getModelsOrNull() {
+  if (!hasMongoConnection()) return null;
   try {
     return await getModels();
-  } catch {
-    return null;
+  } catch (cause) {
+    const error = new Error("The shared database is temporarily unavailable. Please try again in a moment.");
+    error.status = 503;
+    error.cause = cause;
+    throw error;
   }
 }

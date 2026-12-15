@@ -1,18 +1,30 @@
 {
-  "name": "Inspite People",
-  "short_name": "Inspite",
-  "description": "Employee attendance, leave, expenses, and people management for Inspite.",
+  "name": "Prontotech People",
+  "short_name": "Prontotech",
+  "description": "Employee attendance, leave, expenses, and people management for Prontotech AI Solutions.",
   "start_url": "/",
   "scope": "/",
   "display": "standalone",
   "orientation": "portrait",
-  "background_color": "#eef3f8",
-  "theme_color": "#14243e",
+  "background_color": "#0b0b0c",
+  "theme_color": "#0b0b0c",
   "icons": [
     {
       "src": "/app-icon.svg",
       "sizes": "any",
       "type": "image/svg+xml",
+      "purpose": "any"
+    },
+    {
+      "src": "/icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any maskable"
+    },
+    {
+      "src": "/icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
       "purpose": "any maskable"
     }
   ]
