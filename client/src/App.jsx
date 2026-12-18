@@ -243,7 +243,132 @@ function storeRenewedToken(response) {
   if (current?.token) writeSession({ ...current, token: renewed });
 }
 
-async function apiJson(path, options = {}) {
+// ---- Request activity ----
+// Every API call is counted here so the UI can show that it is working: a
+// progress bar across the top of the screen, and a spinner inside the button
+// that started the request (which also stops it being pressed twice).
+const ACTIVITY_TRIGGER_WINDOW_MS = 30000;
+const ACTIVITY_IDLE_DELAY_MS = 150;
+const activity = { pending: 0, active: false, trigger: null, triggerAt: 0, busy: null, idleTimer: 0, listeners: new Set() };
+
+function setActivityActive(active) {
+  if (activity.active === active) return;
+  activity.active = active;
+  activity.listeners.forEach((listener) => listener(active));
+}
+
+function subscribeToActivity(listener) {
+  activity.listeners.add(listener);
+  return () => activity.listeners.delete(listener);
+}
+
+function rememberActivityTrigger(element) {
+  if (!element) return;
+  activity.trigger = element;
+  activity.triggerAt = Date.now();
+}
+
+function releaseBusyTrigger() {
+  if (!activity.busy) return;
+  activity.busy.removeAttribute("data-loading");
+  activity.busy.removeAttribute("aria-busy");
+  if (activity.trigger === activity.busy) activity.trigger = null;
+  activity.busy = null;
+}
+
+function beginRequest() {
+  window.clearTimeout(activity.idleTimer);
+  activity.pending += 1;
+  const trigger = activity.trigger;
+  if (!activity.busy && trigger?.isConnected && Date.now() - activity.triggerAt < ACTIVITY_TRIGGER_WINDOW_MS) {
+    trigger.setAttribute("data-loading", "true");
+    trigger.setAttribute("aria-busy", "true");
+    activity.busy = trigger;
+  }
+  setActivityActive(true);
+}
+
+function endRequest() {
+  activity.pending = Math.max(0, activity.pending - 1);
+  if (activity.pending > 0) return;
+  // Requests often run back to back (save, then reload); wait a moment so the
+  // loader does not flicker between them.
+  window.clearTimeout(activity.idleTimer);
+  activity.idleTimer = window.setTimeout(() => {
+    if (activity.pending > 0) return;
+    releaseBusyTrigger();
+    setActivityActive(false);
+  }, ACTIVITY_IDLE_DELAY_MS);
+}
+
+async function trackRequest(work) {
+  beginRequest();
+  try {
+    return await work();
+  } finally {
+    endRequest();
+  }
+}
+
+if (typeof document !== "undefined") {
+  const pressable = "button, [role='button'], a.table-action, a.primary-button, a.secondary-button";
+  document.addEventListener("click", (event) => {
+    const element = event.target instanceof Element ? event.target.closest(pressable) : null;
+    if (!element) return;
+    if (element.getAttribute("data-loading") === "true") {
+      // Already working on this press: ignore repeats (including Enter key submits).
+      event.preventDefault();
+      event.stopPropagation();
+      return;
+    }
+    rememberActivityTrigger(element);
+  }, true);
+  document.addEventListener("submit", (event) => {
+    const form = event.target;
+    const submitter = event.submitter || (form instanceof HTMLFormElement ? form.querySelector("button[type='submit'], button:not([type])") : null);
+    rememberActivityTrigger(submitter);
+  }, true);
+}
+
+function ActivityIndicator() {
+  const [active, setActive] = useState(activity.active);
+  const [slow, setSlow] = useState(false);
+  useEffect(() => subscribeToActivity(setActive), []);
+  useEffect(() => {
+    if (!active) {
+      setSlow(false);
+      return undefined;
+    }
+    const timer = window.setTimeout(() => setSlow(true), 600);
+    return () => window.clearTimeout(timer);
+  }, [active]);
+  if (!active) return null;
+  return (
+    <div className="activity-indicator no-print" role="status" aria-live="polite">
+      <div className="activity-bar" />
+      {slow ? <div className="activity-pill"><span className="spinner" aria-hidden="true" />Loading…</div> : <span className="visually-hidden">Loading…</span>}
+    </div>
+  );
+}
+
+function PageLoader({ label = "Loading…" }) {
+  return (
+    <div className="page-loader" role="status" aria-live="polite">
+      <span className="spinner spinner-large" aria-hidden="true" />
+      <p>{label}</p>
+    </div>
+  );
+}
+
+function apiJson(path, options = {}) {
+  return trackRequest(() => requestJson(path, options));
+}
+
+function apiFile(path) {
+  return trackRequest(() => requestFile(path));
+}
+
+async function requestJson(path, options = {}) {
   const session = readSession();
   const response = await fetch(`${API_URL}${path}`, {
     ...options,
@@ -264,7 +389,7 @@ async function apiJson(path, options = {}) {
   return response.json();
 }
 
-async function apiFile(path) {
+async function requestFile(path) {
   const session = readSession();
   const response = await fetch(`${API_URL}${path}`, {
     headers: session?.token ? { Authorization: `Bearer ${session.token}` } : {}
@@ -306,8 +431,10 @@ async function uploadToCloudinary(file, signaturePath) {
   formData.append("timestamp", String(credentials.timestamp));
   formData.append("folder", credentials.folder);
   formData.append("signature", credentials.signature);
-  const response = await fetch(`https://api.cloudinary.com/v1_1/${encodeURIComponent(credentials.cloudName)}/auto/upload`, { method: "POST", body: formData });
-  const payload = await response.json().catch(() => ({}));
+  const { response, payload } = await trackRequest(async () => {
+    const uploadResponse = await fetch(`https://api.cloudinary.com/v1_1/${encodeURIComponent(credentials.cloudName)}/auto/upload`, { method: "POST", body: formData });
+    return { response: uploadResponse, payload: await uploadResponse.json().catch(() => ({})) };
+  });
   if (!response.ok || !payload.secure_url) throw new Error(payload.error?.message || "Bill upload to Cloudinary failed.");
   return {
     name: file.name,
@@ -938,6 +1065,7 @@ function App() {
   const [activePage, setActivePage] = useState("home");
   const [apiStatus, setApiStatus] = useState("connecting");
   const [installPrompt, setInstallPrompt] = useState(null);
+  const [initialLoading, setInitialLoading] = useState(false);
   const healthFailuresRef = useRef(0);
   const healthRetryCountRef = useRef(0);
 
@@ -1074,8 +1202,9 @@ function App() {
     let cancelled = false;
 
     refreshBackendHealth();
-    refreshPortalState().then(() => {
-      if (cancelled) return;
+    setInitialLoading(true);
+    refreshPortalState().finally(() => {
+      if (!cancelled) setInitialLoading(false);
     });
     return () => {
       cancelled = true;
@@ -1435,12 +1564,15 @@ function App() {
   };
 
   if (!session) {
-    return <><LoginScreen store={store} onLogin={(nextSession) => { writeSession(nextSession); setSession(nextSession); setActivePage("home"); }} /><ToastHost /></>;
+    return <><LoginScreen store={store} onLogin={(nextSession) => { writeSession(nextSession); setSession(nextSession); setActivePage("home"); }} /><ToastHost /><ActivityIndicator /></>;
   }
 
   if (session.mustChangePassword) {
-    return <><PasswordChangeScreen session={session} onChanged={(nextSession) => { writeSession(nextSession); setSession(nextSession); setActivePage("home"); }} onLogout={signOut} /><ToastHost /></>;
+    return <><PasswordChangeScreen session={session} onChanged={(nextSession) => { writeSession(nextSession); setSession(nextSession); setActivePage("home"); }} onLogout={signOut} /><ToastHost /><ActivityIndicator /></>;
   }
+
+  // Nothing cached yet for this sign-in: show a loader rather than empty screens.
+  const showInitialLoader = initialLoading && !(store.employees || []).length && !(store.logins || []).length;
 
   return (
     <div className={`portal-shell ${activePage === "cashbook" ? "cashbook-workspace" : ""}`.trim()}>
@@ -1448,9 +1580,10 @@ function App() {
       <main className="portal-main">
         <Header session={session} store={store} activePage={activePage} apiStatus={apiStatus} />
         {session.role === "employee" && <InstallAppNotice installPrompt={installPrompt} onPromptUsed={() => setInstallPrompt(null)} />}
-        <RolePage session={session} activePage={activePage} store={store} commit={commit} commitAttendance={commitAttendance} deleteAttendance={deleteAttendance} saveCashbookEntry={saveCashbookEntry} deleteCashbookEntry={deleteCashbookEntry} saveLeaveRequest={saveLeaveRequest} updateLeaveStatus={updateLeaveStatus} deleteLeaveRequest={deleteLeaveRequest} deleteEmployeeProfile={deleteEmployeeProfile} addLoginAccess={addLoginAccess} deleteLoginAccess={deleteLoginAccess} saveEmployeeProfile={saveEmployeeProfile} onEmployeeProfileLoaded={applyEmployeeProfilePayload} apiStatus={apiStatus} />
+        {showInitialLoader ? <PageLoader label="Loading your workspace…" /> : <RolePage session={session} activePage={activePage} store={store} commit={commit} commitAttendance={commitAttendance} deleteAttendance={deleteAttendance} saveCashbookEntry={saveCashbookEntry} deleteCashbookEntry={deleteCashbookEntry} saveLeaveRequest={saveLeaveRequest} updateLeaveStatus={updateLeaveStatus} deleteLeaveRequest={deleteLeaveRequest} deleteEmployeeProfile={deleteEmployeeProfile} addLoginAccess={addLoginAccess} deleteLoginAccess={deleteLoginAccess} saveEmployeeProfile={saveEmployeeProfile} onEmployeeProfileLoaded={applyEmployeeProfilePayload} apiStatus={apiStatus} />}
       </main>
       <ToastHost />
+      <ActivityIndicator />
     </div>
   );
 }
@@ -1590,15 +1723,17 @@ function PasswordChangeScreen({ session, onChanged, onLogout }) {
     }
 
     try {
-      const response = await fetch(`${API_URL}/api/auth/change-password`, {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          Authorization: `Bearer ${session.token}`
-        },
-        body: JSON.stringify({ currentPassword: form.currentPassword, newPassword: form.newPassword })
+      const { response, payload } = await trackRequest(async () => {
+        const changeResponse = await fetch(`${API_URL}/api/auth/change-password`, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${session.token}`
+          },
+          body: JSON.stringify({ currentPassword: form.currentPassword, newPassword: form.newPassword })
+        });
+        return { response: changeResponse, payload: await changeResponse.json().catch(() => ({})) };
       });
-      const payload = await response.json().catch(() => ({}));
       if (!response.ok) throw new Error(payload.error || "Password change failed.");
       toast("Password changed successfully.");
       onChanged({ ...payload.user, token: payload.token });
@@ -1649,10 +1784,18 @@ function getNavItemsForRole(role) {
 
 function Sidebar({ session, activePage, onPageChange, onLogout }) {
   const availableItems = getNavItemsForRole(session.role);
+  const navRef = useRef(null);
+  // On small screens the menu is a horizontal strip: keep the current page in view.
+  useEffect(() => {
+    const nav = navRef.current;
+    const current = nav?.querySelector(".nav-link.active");
+    if (!nav || !current || nav.scrollWidth <= nav.clientWidth) return;
+    nav.scrollTo({ left: current.offsetLeft - (nav.clientWidth - current.offsetWidth) / 2, behavior: "smooth" });
+  }, [activePage]);
   return (
     <aside className="sidebar">
       <img src={brandLogoImage} alt="" />
-      <nav>
+      <nav ref={navRef}>
         <span className="nav-pill">{session.name}</span>
         {availableItems.map((item) => (
           <button
@@ -1693,8 +1836,10 @@ function Header({ session, store, activePage, apiStatus }) {
       <div>
         <p>{session.email}</p>
         <h1>{session.name} - {pageTitle}</h1>
-        <span className={`api-status ${apiStatus}`}>{statusLabel}</span>
-        <button type="button" className="secondary-button header-alert-button" onClick={() => enableAdminPhoneAlerts().then(() => toast("Phone leave alerts enabled.")).catch((error) => toast(error.message || "Could not enable phone alerts.", "error"))}>Enable Phone Alerts</button>
+        <div className="header-actions">
+          <span className={`api-status ${apiStatus}`}>{statusLabel}</span>
+          <button type="button" className="secondary-button header-alert-button" onClick={() => enableAdminPhoneAlerts().then(() => toast("Phone leave alerts enabled.")).catch((error) => toast(error.message || "Could not enable phone alerts.", "error"))}>Enable Phone Alerts</button>
+        </div>
       </div>
       {session.role !== "employee" && (
         <div className="header-metrics">
@@ -1822,14 +1967,14 @@ function EmployeeProfileMissing({ session, onEmployeeProfileLoaded }) {
       <Panel title="Employee Profile Required" className="full-row-panel">
         <div className="empty-note">
           {loadingProfile ? (
-            <p>Loading your employee profile...</p>
+            <PageLoader label="Loading your employee profile…" />
           ) : loadFailed ? (
             <>
               <p>No employee profile is registered for {session.email}. Ask Admin to confirm this email in the Employee Directory.</p>
               <button type="button" className="primary-button" onClick={loadEmployeeProfile}>Retry Profile Load</button>
             </>
           ) : (
-            <p>Loading your employee profile...</p>
+            <PageLoader label="Loading your employee profile…" />
           )}
         </div>
       </Panel>
@@ -2996,7 +3141,7 @@ function CashbookPage({ store, createdBy, onSaveEntry, onDeleteEntry }) {
               <div><strong>{item.description}</strong><span>{billDate(item.date)} · {item.paymentMode}{item.attachment?.dataUrl ? " · Bill attached" : ""}</span></div>
               <strong className={item.type === "In" ? "cash-in" : "cash-out"}>{item.type === "In" ? "+" : "−"}{moneyInr(item.amount)}</strong>
               <div className="cashbook-entry-actions"><button className="table-action" type="button" onClick={() => editEntry(item)}>Edit</button>{item.attachment?.name ? <button className="table-action" type="button" onClick={() => viewBill(item)}>View Bill</button> : null}<button className="icon-action danger" type="button" title="Delete transaction" onClick={() => deleteEntry(item.id)}>×</button></div>
-            </article>) : <p className="empty-note">No cashbook transactions found.</p>}
+            </article>) : !pageData && !pageError ? <PageLoader label="Loading cashbook…" /> : <p className="empty-note">No cashbook transactions found.</p>}
           </div>
           <form className="cashbook-entry-form" onSubmit={addEntry}>
             <h3>{editingEntryId ? "Edit transaction" : "Add transaction"}</h3>
@@ -4340,7 +4485,9 @@ function ReceiptPreviewModal({ receipt: receiptRecord, ownerId, onClose }) {
         </header>
         <div className="receipt-preview-frame">
           {!source ? (
-            <p className="empty-note">{loadError || (receiptRecord?.stored ? "Loading receipt..." : "Receipt data is unavailable for this record.")}</p>
+            loadError || !receiptRecord?.stored
+              ? <p className="empty-note">{loadError || "Receipt data is unavailable for this record."}</p>
+              : <PageLoader label="Loading receipt…" />
           ) : isPdf ? (
             <iframe title={receipt.name || "Receipt PDF"} src={source} />
           ) : (
