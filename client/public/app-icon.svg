@@ -1,9 +1,28 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" role="img" aria-label="Inspite People">
-  <rect width="512" height="512" rx="96" fill="#14243e"/>
-  <circle cx="378" cy="132" r="18" fill="#2a7de1"/>
-  <circle cx="416" cy="174" r="14" fill="#b12aa4"/>
-  <circle cx="393" cy="224" r="10" fill="#2a7de1"/>
-  <text x="72" y="290" fill="#ffffff" font-family="Arial, Helvetica, sans-serif" font-size="96" font-weight="700">in</text>
-  <text x="162" y="290" fill="#b12aa4" font-family="Arial, Helvetica, sans-serif" font-size="96" font-weight="700">spite</text>
-  <text x="80" y="346" fill="#c8d7eb" font-family="Arial, Helvetica, sans-serif" font-size="34" font-weight="600">people</text>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" role="img" aria-label="Prontotech">
+  <defs>
+    <linearGradient id="gold" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#f5c84c"/>
+      <stop offset=".55" stop-color="#d4a62a"/>
+      <stop offset="1" stop-color="#a8791a"/>
+    </linearGradient>
+    <radialGradient id="glow" cx=".5" cy=".42" r=".6">
+      <stop offset="0" stop-color="#2a2110"/>
+      <stop offset="1" stop-color="#000"/>
+    </radialGradient>
+  </defs>
+  <rect width="512" height="512" rx="104" fill="url(#glow)"/>
+  <rect x="6" y="6" width="500" height="500" rx="99" fill="none" stroke="#d4a62a" stroke-opacity=".35" stroke-width="4"/>
+  <g fill="none" stroke="url(#gold)" stroke-linecap="round" stroke-linejoin="round">
+    <!-- outer P: stem + bowl -->
+    <path d="M150 412 V108 H272 A112 112 0 0 1 272 332 H222" stroke-width="40"/>
+    <!-- inner circuit P -->
+    <path d="M206 168 H272 A52 52 0 0 1 272 272 H222" stroke-width="26"/>
+    <!-- circuit trace down from inner node -->
+    <path d="M206 236 V330 L222 346 V388" stroke-width="16"/>
+  </g>
+  <g fill="#000" stroke="url(#gold)" stroke-width="14">
+    <circle cx="206" cy="168" r="20"/>
+    <circle cx="206" cy="236" r="18"/>
+    <circle cx="222" cy="404" r="20"/>
+  </g>
 </svg>

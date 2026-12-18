@@ -1,13 +1,22 @@
 import React, { useEffect, useRef, useState } from "react";
 import { jsPDF } from "jspdf";
-import inspiteLogoImage from "./assets/inspite-logo.png";
+import brandLogoImage from "./assets/prontotech-logo.png";
 
+// Browser storage keys keep their original names so signed-in users are not
+// logged out by the rebrand.
 const STORAGE_KEY = "inspite.people.role.portal";
 const SESSION_KEY = "inspite.people.role.session";
 const LOCAL_PASSWORDS_KEY = "inspite.people.local.passwords";
 const REMEMBERED_EMAIL_KEY = "inspite.people.remembered.email";
 const API_URL = import.meta.env.VITE_API_URL || (import.meta.env.DEV ? "http://127.0.0.1:5018" : "");
-const LOCAL_PASSWORD_FALLBACK_ENABLED = import.meta.env.DEV || import.meta.env.VITE_ALLOW_LOCAL_PASSWORD_FALLBACK === "true";
+// Browser-only password logins were removed: every sign-in goes through the API.
+const LOCAL_PASSWORD_FALLBACK_ENABLED = false;
+const CASHBOOK_BACKUP_KEY = "inspite-cashbook-backup";
+const COMPANY_DISPLAY_NAME = "Prontotech AI Solutions";
+// Name printed on new invoices; existing invoices keep the name they were saved with.
+const COMPANY_LEGAL_NAME = "Prontotech AI Solutions";
+// Sections of the shared portal that Admin/HR save through PUT /api/portal.
+const EDITABLE_PORTAL_SLICES = ["ledger", "expenses", "bills"];
 const CHECKIN_LOCATION = {
   latitude: Number(import.meta.env.VITE_CHECKIN_LATITUDE || 10.0005506),
   longitude: Number(import.meta.env.VITE_CHECKIN_LONGITUDE || 76.3495145),
@@ -15,9 +24,9 @@ const CHECKIN_LOCATION = {
 };
 
 const roles = {
-  admin: { title: "Admin", email: "sayanezrin@gmail.com", password: "admin123" },
-  hr: { title: "HR / Accountant", email: "hr@inspite.local", password: "HR@123" },
-  employee: { title: "Employee", email: "employee@inspite.local", password: "Employee@123" }
+  admin: { title: "Admin" },
+  hr: { title: "HR / Accountant" },
+  employee: { title: "Employee" }
 };
 
 const seedState = {
@@ -56,6 +65,16 @@ function writeState(value) {
     window.localStorage.setItem(STORAGE_KEY, JSON.stringify(value));
   } catch {
     // The UI remains usable even if browser storage is unavailable.
+  }
+}
+
+// Remove every cached copy of portal data from this browser, so the next
+// person who signs in on the same device cannot see it.
+function clearLocalPortalData() {
+  try {
+    [STORAGE_KEY, SESSION_KEY, LOCAL_PASSWORDS_KEY, CASHBOOK_BACKUP_KEY].forEach((key) => window.localStorage.removeItem(key));
+  } catch {
+    // Nothing else to clear.
   }
 }
 
@@ -211,74 +230,17 @@ function isInstalledWebApp() {
   return window.matchMedia?.("(display-mode: standalone)")?.matches || window.navigator.standalone === true;
 }
 
-function readLocalPasswords() {
-  try {
-    const saved = window.localStorage.getItem(LOCAL_PASSWORDS_KEY);
-    return saved ? JSON.parse(saved) : {};
-  } catch {
-    return {};
-  }
-}
-
-function writeLocalPasswords(value) {
-  try {
-    window.localStorage.setItem(LOCAL_PASSWORDS_KEY, JSON.stringify(value));
-  } catch {
-    // Local fallback passwords are best-effort only.
-  }
-}
-
 function normalizeRole(role) {
   return role?.trim().toLowerCase() === "hr / accountant" ? "hr" : role?.trim().toLowerCase() || "employee";
 }
 
-function getFirstName(name, email = "") {
-  const nameFirst = String(name || "").trim().split(/\s+/).find(Boolean);
-  const emailFirst = String(email || "").trim().split("@")[0]?.split(/[._-]/).find(Boolean);
-  const rawFirst = nameFirst || emailFirst || "Employee";
-  return rawFirst.charAt(0).toUpperCase() + rawFirst.slice(1).toLowerCase();
-}
-
-function initialPasswordForUser(user) {
-  return `${getFirstName(user?.name, user?.email)}@123`;
-}
-
-function localPasswordKey(email, role) {
-  return `${normalizeRole(role)}:${String(email || "").trim().toLowerCase()}`;
-}
-
-function getLocalPasswordLogin({ email, password, selectedRole, store }) {
-  const normalizedEmail = email.trim().toLowerCase();
-  const normalizedRole = normalizeRole(selectedRole);
-
-  if (normalizedEmail === roles.admin.email) {
-    if (normalizedRole !== "admin" || password.trim() !== roles.admin.password) return null;
-    return { email: normalizedEmail, name: "Saya Nezrin", role: "admin", provider: "local-password", token: `local-${Date.now()}`, mustChangePassword: true };
-  }
-
-  const registeredUser = [
-    { email: roles.hr.email, name: roles.hr.title, accessRole: "hr" },
-    { email: roles.employee.email, name: roles.employee.title, accessRole: "employee" },
-    ...(store.logins || []),
-    ...(store.employees || [])
-  ].find((user) => user.email?.trim().toLowerCase() === normalizedEmail && normalizeRole(user.accessRole) === normalizedRole);
-
-  if (!registeredUser) return null;
-  const savedPassword = readLocalPasswords()[localPasswordKey(normalizedEmail, normalizedRole)];
-  if (savedPassword) {
-    if (password.trim() !== savedPassword) return null;
-  } else if (password.trim() !== initialPasswordForUser({ ...registeredUser, email: normalizedEmail })) {
-    return null;
-  }
-
-  return {
-    email: normalizedEmail,
-    name: registeredUser?.name || roles[normalizedRole]?.title || "Employee",
-    role: normalizedRole,
-    provider: "local-password",
-    token: `local-${Date.now()}`,
-    mustChangePassword: !savedPassword
-  };
+// The server hands active users a renewed token now and then, so only a week
+// without using the app signs them out.
+function storeRenewedToken(response) {
+  const renewed = response.headers.get("X-Session-Token");
+  if (!renewed) return;
+  const current = readSession();
+  if (current?.token) writeSession({ ...current, token: renewed });
 }
 
 async function apiJson(path, options = {}) {
@@ -291,6 +253,7 @@ async function apiJson(path, options = {}) {
       ...(options.headers || {})
     }
   });
+  storeRenewedToken(response);
   if (!response.ok) {
     const payload = await response.json().catch(() => ({}));
     const error = new Error(payload.error || payload.detail || `API request failed: ${response.status}`);
@@ -306,6 +269,7 @@ async function apiFile(path) {
   const response = await fetch(`${API_URL}${path}`, {
     headers: session?.token ? { Authorization: `Bearer ${session.token}` } : {}
   });
+  storeRenewedToken(response);
   if (!response.ok) {
     const payload = await response.json().catch(() => ({}));
     const error = new Error(payload.error || payload.detail || `API request failed: ${response.status}`);
@@ -319,7 +283,23 @@ async function apiFile(path) {
 }
 
 async function uploadCashbookBill(file) {
-  const credentials = await apiJson("/api/cashbook/upload-signature", { method: "POST" });
+  return uploadToCloudinary(file, "/api/cashbook/upload-signature");
+}
+
+// Receipts go to cloud storage when it is configured; otherwise small files
+// (up to 700 KB) are kept inline so expense claims still work.
+async function readReceiptFile(file) {
+  try {
+    return await uploadToCloudinary(file, "/api/uploads/receipt-signature");
+  } catch (error) {
+    if (error.status !== 503) throw error;
+    if (file.size > 700 * 1024) throw new Error("Cloud receipt storage is not configured, so receipts must be 700 KB or smaller.");
+    return { name: file.name, type: file.type, size: file.size, dataUrl: await fileToDataUrl(file) };
+  }
+}
+
+async function uploadToCloudinary(file, signaturePath) {
+  const credentials = await apiJson(signaturePath, { method: "POST" });
   const formData = new FormData();
   formData.append("file", file);
   formData.append("api_key", credentials.apiKey);
@@ -470,6 +450,7 @@ const ledgerCsvColumns = ["id", "type", "date", "account", "category", "amount",
 const expenseCsvColumns = ["id", "employeeId", "employeeName", "category", "date", "amount", "notes", "status", "submittedAt", "createdBy", "receiptName"];
 const financeExportColumns = financeRegisterColumns;
 const TOAST_EVENT = "inspite-toast";
+const TEMPORARY_PASSWORD_EVENT = "prontotech-temporary-password";
 const cashbookColumns = [
   { key: "time", label: "Time" },
   { key: "paymentMode", label: "Payment Mode" },
@@ -482,6 +463,46 @@ const cashbookColumns = [
 
 function toast(message, type = "success") {
   window.dispatchEvent(new CustomEvent(TOAST_EVENT, { detail: { id: uid("TOAST"), message, type } }));
+}
+
+// Shows a new account's one-time password to Admin until they close it.
+function showTemporaryPassword(email, password) {
+  if (!password) return;
+  window.dispatchEvent(new CustomEvent(TEMPORARY_PASSWORD_EVENT, { detail: { email, password } }));
+}
+
+function TemporaryPasswordNotice() {
+  const [notice, setNotice] = useState(null);
+  const [copied, setCopied] = useState(false);
+
+  useEffect(() => {
+    const onNotice = (event) => { setNotice(event.detail); setCopied(false); };
+    window.addEventListener(TEMPORARY_PASSWORD_EVENT, onNotice);
+    return () => window.removeEventListener(TEMPORARY_PASSWORD_EVENT, onNotice);
+  }, []);
+
+  if (!notice) return null;
+  const copy = async () => {
+    try {
+      await navigator.clipboard.writeText(notice.password);
+      setCopied(true);
+    } catch {
+      toast("Copy failed. Select the password and copy it instead.", "error");
+    }
+  };
+  return (
+    <div className="receipt-modal-backdrop" role="presentation">
+      <section className="receipt-modal temporary-password-modal" role="dialog" aria-modal="true" aria-label="Temporary password">
+        <header><div><h2>Temporary password</h2><p>{notice.email}</p></div></header>
+        <p>Give this password to the person privately. It is shown only once. They must choose their own password when they first sign in.</p>
+        <code className="temporary-password-value">{notice.password}</code>
+        <div className="modal-form-actions">
+          <button type="button" className="secondary-button" onClick={copy}>{copied ? "Copied" : "Copy password"}</button>
+          <button type="button" className="primary-button" onClick={() => setNotice(null)}>Done</button>
+        </div>
+      </section>
+    </div>
+  );
 }
 
 function ToastHost() {
@@ -500,11 +521,14 @@ function ToastHost() {
   }, []);
 
   return (
-    <div className="toast-stack" role="status" aria-live="polite">
-      {items.map((item) => (
-        <div className={`toast-message ${item.type}`} key={item.id}>{item.message}</div>
-      ))}
-    </div>
+    <>
+      <div className="toast-stack" role="status" aria-live="polite">
+        {items.map((item) => (
+          <div className={`toast-message ${item.type}`} key={item.id}>{item.message}</div>
+        ))}
+      </div>
+      <TemporaryPasswordNotice />
+    </>
   );
 }
 
@@ -860,18 +884,56 @@ async function readEmployeeDocument(file) {
   return { name: file.name, type: file.type, size: file.size, dataUrl: await fileToDataUrl(file) };
 }
 
-function EmployeeDocumentLinks({ document }) {
-  if (!document?.dataUrl) return <span>--</span>;
+function EmployeeDocumentLinks({ document, employeeId }) {
+  const [opening, setOpening] = useState(false);
+  const directSource = document?.dataUrl || document?.url || "";
+  if (!directSource && !document?.stored) return <span>--</span>;
+
+  const openStored = async (download) => {
+    setOpening(true);
+    try {
+      const file = await apiJson(`/api/attachments/employee/${encodeURIComponent(employeeId)}`);
+      const source = file.dataUrl || file.url;
+      const link = window.document.createElement("a");
+      link.href = source;
+      link.target = "_blank";
+      link.rel = "noreferrer";
+      if (download) link.download = file.name || "document";
+      link.click();
+    } catch (error) {
+      toast(error.message || "The document could not be opened.", "error");
+    } finally {
+      setOpening(false);
+    }
+  };
+
+  if (!directSource) {
+    return (
+      <span className="document-links">
+        <button type="button" className="table-action" disabled={opening} onClick={() => openStored(false)}>View</button>
+        <button type="button" className="table-action" disabled={opening} onClick={() => openStored(true)}>Download</button>
+      </span>
+    );
+  }
   return (
     <span className="document-links">
-      <a href={document.dataUrl} target="_blank" rel="noreferrer" title={`View ${document.name}`}>View</a>
-      <a href={document.dataUrl} download={document.name} title={`Download ${document.name}`}>Download</a>
+      <a href={directSource} target="_blank" rel="noreferrer" title={`View ${document.name}`}>View</a>
+      <a href={directSource} download={document.name} title={`Download ${document.name}`}>Download</a>
     </span>
   );
 }
 
 function App() {
-  const [store, setStore] = useState(readState);
+  const [store, setStoreState] = useState(readState);
+  // Always-current copy of the store for async saves (avoids stale closures).
+  const storeRef = useRef(store);
+  const setStore = (updater) => {
+    setStoreState((current) => {
+      const next = typeof updater === "function" ? updater(current) : updater;
+      storeRef.current = next;
+      return next;
+    });
+  };
   const [session, setSession] = useState(readSession);
   const [activePage, setActivePage] = useState("home");
   const [apiStatus, setApiStatus] = useState("connecting");
@@ -992,10 +1054,9 @@ function App() {
         return nextPayload;
       })
       .catch((error) => {
-        if (!LOCAL_PASSWORD_FALLBACK_ENABLED && (error.status === 401 || error.status === 403)) {
-          writeSession(null);
-          setSession(null);
-          toast("Please sign in again to load shared admin data.", "error");
+        if (error.status === 401) {
+          signOut();
+          toast(error.message || "Please sign in again.", "error");
           return null;
         }
         if (session?.role === "employee") {
@@ -1009,7 +1070,7 @@ function App() {
   };
 
   useEffect(() => {
-    if (!session?.token) return;
+    if (!session?.token || session.mustChangePassword) return;
     let cancelled = false;
 
     refreshBackendHealth();
@@ -1032,20 +1093,57 @@ function App() {
     if (!allowed) setActivePage("home");
   }, [activePage, session]);
 
-  const commit = (updater) => {
-    setStore((current) => {
-      const next = typeof updater === "function" ? updater(current) : updater;
-      const normalizedNext = ensureEmployeeProfilesForLogins(next);
-      savePortalState(normalizedNext).then(() => {
-        window.setTimeout(refreshPortalState, 250);
-      });
-      return normalizedNext;
-    });
+  const signOut = () => {
+    clearLocalPortalData();
+    storeRef.current = seedState;
+    setStoreState(seedState);
+    setSession(null);
+  };
+
+  // Saves a change made by `updater`. Finance, expense and bill lists are sent
+  // to the server (only the sections that changed, with their versions); all
+  // other sections have their own APIs, so those changes are applied locally.
+  // Resolves to true only once the server has accepted the change.
+  const commit = async (updater, { localOnly = false } = {}) => {
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      const current = storeRef.current;
+      const next = ensureEmployeeProfilesForLogins(typeof updater === "function" ? updater(current) : updater);
+      const changedSlices = localOnly || session?.role === "employee"
+        ? []
+        : EDITABLE_PORTAL_SLICES.filter((slice) => JSON.stringify(current[slice] || []) !== JSON.stringify(next[slice] || []));
+      if (!changedSlices.length) {
+        storeRef.current = next;
+        setStoreState(next);
+        writeState(next);
+        return true;
+      }
+      const body = { sliceRevisions: current.sliceRevisions || {} };
+      changedSlices.forEach((slice) => { body[slice] = next[slice]; });
+      try {
+        const result = await apiJson("/api/portal", { method: "PUT", body: JSON.stringify(body) });
+        const saved = { ...next, sliceRevisions: result?.sliceRevisions || next.sliceRevisions };
+        storeRef.current = saved;
+        setStoreState(saved);
+        writeState(saved);
+        return true;
+      } catch (error) {
+        if (error.status === 409 && attempt === 0 && /changed these records/i.test(error.message || "")) {
+          // Someone else saved first: reload and re-apply this change on top.
+          await refreshPortalState();
+          continue;
+        }
+        toast(error.message || "The change was not saved. Please try again.", "error");
+        await refreshPortalState();
+        return false;
+      }
+    }
+    return false;
   };
 
   const commitAttendance = async (updater, attendanceRecord) => {
-    const next = ensureEmployeeProfilesForLogins(typeof updater === "function" ? updater(store) : updater);
-    const changedRecord = attendanceRecord || findChangedAttendanceRecord(store.attendance, next.attendance);
+    const currentStore = storeRef.current;
+    const next = ensureEmployeeProfilesForLogins(typeof updater === "function" ? updater(currentStore) : updater);
+    const changedRecord = attendanceRecord || findChangedAttendanceRecord(currentStore.attendance, next.attendance);
     if (!changedRecord) {
       toast("No attendance change found.", "error");
       return false;
@@ -1258,6 +1356,32 @@ function App() {
     }
   };
 
+  const addLoginAccess = async (login) => {
+    try {
+      const saved = await apiJson("/api/logins", {
+        method: "POST",
+        body: JSON.stringify(login)
+      });
+      setStore((current) => {
+        const savedEmail = String(saved.login.email || "").trim().toLowerCase();
+        const next = ensureEmployeeProfilesForLogins({
+          ...current,
+          logins: [saved.login, ...(current.logins || []).filter((item) => String(item.email || "").trim().toLowerCase() !== savedEmail)],
+          employees: saved.employees || current.employees
+        });
+        writeState(next);
+        return next;
+      });
+      window.setTimeout(refreshPortalState, 250);
+      toast("Login access added.");
+      showTemporaryPassword(saved.login.email, saved.temporaryPassword);
+      return true;
+    } catch (error) {
+      toast(error.message || "Login access could not be added. Please try again.", "error");
+      return false;
+    }
+  };
+
   const deleteLoginAccess = async (loginId) => {
     try {
       await apiJson(`/api/logins/${encodeURIComponent(loginId)}`, { method: "DELETE" });
@@ -1286,6 +1410,7 @@ function App() {
       });
       const savedEmployee = saved.employee;
       const savedLogin = saved.login;
+      showTemporaryPassword(savedLogin?.email, saved.temporaryPassword);
       setStore((current) => {
         const next = {
           ...current,
@@ -1314,16 +1439,16 @@ function App() {
   }
 
   if (session.mustChangePassword) {
-    return <><PasswordChangeScreen session={session} onChanged={(nextSession) => { writeSession(nextSession); setSession(nextSession); setActivePage("home"); }} onLogout={() => { writeSession(null); setSession(null); }} /><ToastHost /></>;
+    return <><PasswordChangeScreen session={session} onChanged={(nextSession) => { writeSession(nextSession); setSession(nextSession); setActivePage("home"); }} onLogout={signOut} /><ToastHost /></>;
   }
 
   return (
     <div className={`portal-shell ${activePage === "cashbook" ? "cashbook-workspace" : ""}`.trim()}>
-      <Sidebar session={session} activePage={activePage} onPageChange={setActivePage} onLogout={() => { writeSession(null); setSession(null); }} />
+      <Sidebar session={session} activePage={activePage} onPageChange={setActivePage} onLogout={signOut} />
       <main className="portal-main">
         <Header session={session} store={store} activePage={activePage} apiStatus={apiStatus} />
         {session.role === "employee" && <InstallAppNotice installPrompt={installPrompt} onPromptUsed={() => setInstallPrompt(null)} />}
-        <RolePage session={session} activePage={activePage} store={store} commit={commit} commitAttendance={commitAttendance} deleteAttendance={deleteAttendance} saveCashbookEntry={saveCashbookEntry} deleteCashbookEntry={deleteCashbookEntry} saveLeaveRequest={saveLeaveRequest} updateLeaveStatus={updateLeaveStatus} deleteLeaveRequest={deleteLeaveRequest} deleteEmployeeProfile={deleteEmployeeProfile} deleteLoginAccess={deleteLoginAccess} saveEmployeeProfile={saveEmployeeProfile} onEmployeeProfileLoaded={applyEmployeeProfilePayload} apiStatus={apiStatus} />
+        <RolePage session={session} activePage={activePage} store={store} commit={commit} commitAttendance={commitAttendance} deleteAttendance={deleteAttendance} saveCashbookEntry={saveCashbookEntry} deleteCashbookEntry={deleteCashbookEntry} saveLeaveRequest={saveLeaveRequest} updateLeaveStatus={updateLeaveStatus} deleteLeaveRequest={deleteLeaveRequest} deleteEmployeeProfile={deleteEmployeeProfile} addLoginAccess={addLoginAccess} deleteLoginAccess={deleteLoginAccess} saveEmployeeProfile={saveEmployeeProfile} onEmployeeProfileLoaded={applyEmployeeProfilePayload} apiStatus={apiStatus} />
       </main>
       <ToastHost />
     </div>
@@ -1351,7 +1476,7 @@ function InstallAppNotice({ installPrompt, onPromptUsed }) {
   return (
     <section className="install-app-notice" aria-label="Install mobile app notice">
       <div>
-        <strong>Download Inspite People on your phone</strong>
+        <strong>Download Prontotech People on your phone</strong>
         <span>{isIos ? "Tap Share, then Add to Home Screen." : "Install it as a mobile web app for faster check-in."}</span>
       </div>
       <button type="button" className="primary-button" onClick={installApp}>{installPrompt ? "Install App" : "How to Install"}</button>
@@ -1388,23 +1513,18 @@ function LoginScreen({ store, onLogin }) {
       toast("Signed in successfully.");
       onLogin({ ...login.user, token: login.token });
     } catch (error) {
-      const localLogin = LOCAL_PASSWORD_FALLBACK_ENABLED ? getLocalPasswordLogin({ ...form, selectedRole, store }) : null;
-      if (localLogin) {
-        writeRememberedEmail(form.email);
-        toast("Signed in with local fallback storage.");
-        onLogin(localLogin);
-        return;
-      }
       setError(error.status === 401
-        ? "Check the selected dashboard, email, and password."
-        : "Backend login is unavailable. Check the selected dashboard, email, and password.");
+        ? "Check the selected role, email, and password."
+        : error.status === 500
+          ? error.message
+          : "The server is unavailable right now. Please try again in a moment.");
     }
   };
 
   return (
     <div className="login-page">
       <section className="login-copy">
-        <img src={inspiteLogoImage} alt="Inspite Technologies" />
+        <img src={brandLogoImage} alt="Prontotech AI Solutions" />
         <h1>Work smarter. Track better. Approve faster.</h1>
         <p>Choose one of the three logins to manage employee records, finance entries, approvals, attendance, leave, and reimbursements.</p>
       </section>
@@ -1443,7 +1563,7 @@ function LoginScreen({ store, onLogin }) {
         {error && <p className="form-error">{error}</p>}
         <button className="primary-button" type="submit">Open Dashboard</button>
         <div className="credential-list">
-          <span>First password: FirstName@123</span>
+          <span>First time? Use the temporary password Admin gave you.</span>
           <span>Use the email assigned by Admin.</span>
         </div>
       </form>
@@ -1462,29 +1582,10 @@ function PasswordChangeScreen({ session, onChanged, onLogout }) {
       toast("New password and confirmation must match.", "error");
       return;
     }
-    if (form.newPassword.trim().length < 6) {
-      setError("New password must be at least 6 characters.");
-      toast("New password must be at least 6 characters.", "error");
-      return;
-    }
-    if (session.provider === "local-password") {
-      const passwordKey = localPasswordKey(session.email, session.role);
-      const savedPasswords = readLocalPasswords();
-      const currentPassword = savedPasswords[passwordKey] || initialPasswordForUser(session);
-      if (form.currentPassword.trim() !== currentPassword) {
-        setError("Current password is incorrect.");
-        toast("Current password is incorrect.", "error");
-        return;
-      }
-      if (form.newPassword.trim() === currentPassword) {
-        setError("Choose a new password that is different from the initial password.");
-        toast("Choose a different new password.", "error");
-        return;
-      }
-      const nextPasswords = { ...savedPasswords, [passwordKey]: form.newPassword.trim() };
-      writeLocalPasswords(nextPasswords);
-      toast("Password changed successfully.");
-      onChanged({ ...session, mustChangePassword: false });
+    const newPassword = form.newPassword.trim();
+    if (newPassword.length < 8 || !/[A-Za-z]/.test(newPassword) || !/\d/.test(newPassword)) {
+      setError("New password must be at least 8 characters and include letters and numbers.");
+      toast("New password must be at least 8 characters and include letters and numbers.", "error");
       return;
     }
 
@@ -1510,7 +1611,7 @@ function PasswordChangeScreen({ session, onChanged, onLogout }) {
   return (
     <div className="login-page password-change-page">
       <section className="login-copy">
-        <img src={inspiteLogoImage} alt="Inspite Technologies" />
+        <img src={brandLogoImage} alt="Prontotech AI Solutions" />
         <h1>Set your new password</h1>
         <p>Your first password is only for the first sign in. Create a private password before opening the dashboard.</p>
       </section>
@@ -1550,7 +1651,7 @@ function Sidebar({ session, activePage, onPageChange, onLogout }) {
   const availableItems = getNavItemsForRole(session.role);
   return (
     <aside className="sidebar">
-      <img src={inspiteLogoImage} alt="" />
+      <img src={brandLogoImage} alt="" />
       <nav>
         <span className="nav-pill">{session.name}</span>
         {availableItems.map((item) => (
@@ -1607,14 +1708,14 @@ function Header({ session, store, activePage, apiStatus }) {
   );
 }
 
-function RolePage({ session, activePage, store, commit, commitAttendance, deleteAttendance, saveCashbookEntry, deleteCashbookEntry, saveLeaveRequest, updateLeaveStatus, deleteLeaveRequest, deleteEmployeeProfile, deleteLoginAccess, saveEmployeeProfile, onEmployeeProfileLoaded, apiStatus }) {
-  if (session.role === "admin") return <AdminPage activePage={activePage} store={store} commit={commit} commitAttendance={commitAttendance} deleteAttendance={deleteAttendance} saveCashbookEntry={saveCashbookEntry} deleteCashbookEntry={deleteCashbookEntry} updateLeaveStatus={updateLeaveStatus} deleteEmployeeProfile={deleteEmployeeProfile} deleteLoginAccess={deleteLoginAccess} saveEmployeeProfile={saveEmployeeProfile} session={session} apiStatus={apiStatus} />;
+function RolePage({ session, activePage, store, commit, commitAttendance, deleteAttendance, saveCashbookEntry, deleteCashbookEntry, saveLeaveRequest, updateLeaveStatus, deleteLeaveRequest, deleteEmployeeProfile, addLoginAccess, deleteLoginAccess, saveEmployeeProfile, onEmployeeProfileLoaded, apiStatus }) {
+  if (session.role === "admin") return <AdminPage activePage={activePage} store={store} commit={commit} commitAttendance={commitAttendance} deleteAttendance={deleteAttendance} saveCashbookEntry={saveCashbookEntry} deleteCashbookEntry={deleteCashbookEntry} updateLeaveStatus={updateLeaveStatus} deleteEmployeeProfile={deleteEmployeeProfile} addLoginAccess={addLoginAccess} deleteLoginAccess={deleteLoginAccess} saveEmployeeProfile={saveEmployeeProfile} session={session} apiStatus={apiStatus} />;
   if (session.role === "hr") return <HrPage activePage={activePage} store={store} commit={commit} commitAttendance={commitAttendance} deleteAttendance={deleteAttendance} saveCashbookEntry={saveCashbookEntry} deleteCashbookEntry={deleteCashbookEntry} updateLeaveStatus={updateLeaveStatus} saveEmployeeProfile={saveEmployeeProfile} session={session} apiStatus={apiStatus} />;
   return <EmployeePage activePage={activePage} store={store} commit={commit} commitAttendance={commitAttendance} saveLeaveRequest={saveLeaveRequest} deleteLeaveRequest={deleteLeaveRequest} session={session} onEmployeeProfileLoaded={onEmployeeProfileLoaded} apiStatus={apiStatus} />;
 }
 
-function AdminPage({ activePage, store, commit, commitAttendance, deleteAttendance, saveCashbookEntry, deleteCashbookEntry, updateLeaveStatus, deleteEmployeeProfile, deleteLoginAccess, saveEmployeeProfile, session, apiStatus }) {
-  if (activePage === "logins") return <DashboardGrid><AddLoginPanel commit={commit} /><LoginAccessTable logins={store.logins || []} commit={commit} onDeleteLogin={deleteLoginAccess} className="full-row-panel" /></DashboardGrid>;
+function AdminPage({ activePage, store, commit, commitAttendance, deleteAttendance, saveCashbookEntry, deleteCashbookEntry, updateLeaveStatus, deleteEmployeeProfile, addLoginAccess, deleteLoginAccess, saveEmployeeProfile, session, apiStatus }) {
+  if (activePage === "logins") return <DashboardGrid><AddLoginPanel onAddLogin={addLoginAccess} /><LoginAccessTable logins={store.logins || []} commit={commit} onDeleteLogin={deleteLoginAccess} className="full-row-panel" /></DashboardGrid>;
   if (activePage === "employees") return <DashboardGrid><AddEmployeePanel commit={commit} /><EmployeeTable employees={store.employees} commit={commit} onSaveEmployee={saveEmployeeProfile} onDeleteEmployee={deleteEmployeeProfile} canEdit canDelete className="full-row-panel" /></DashboardGrid>;
   if (activePage === "finance") return <DashboardGrid><AdminExpenseFormPanel store={store} commit={commit} createdBy="Admin" title="Add Debit Expense" /><FinancePanel store={store} commit={commit} canManage canExport className="full-row-panel" /></DashboardGrid>;
   if (activePage === "billing") return <BillingPage store={store} commit={commit} createdBy="Admin" />;
@@ -1688,7 +1789,7 @@ function EmployeeProfilePanel({ employee }) {
         ))}
         <div className="profile-detail">
           <span>Aadhaar Card</span>
-          <strong><EmployeeDocumentLinks document={employee.aadhaarDocument} /></strong>
+          <strong><EmployeeDocumentLinks document={employee.aadhaarDocument} employeeId={employee.id} /></strong>
         </div>
       </div>
     </Panel>
@@ -1894,7 +1995,7 @@ function TaskManagerPage({ store, commit, session, currentEmployee }) {
     [status.id]: visibleTasks.filter((task) => task.status === status.id).length
   }), {});
 
-  const addTask = (event) => {
+  const addTask = async (event) => {
     event.preventDefault();
     if (!employee) {
       toast("Employee profile is required before adding tasks.", "error");
@@ -1917,20 +2018,30 @@ function TaskManagerPage({ store, commit, session, currentEmployee }) {
       createdAt: now,
       updatedAt: now
     };
-    commit((current) => ({ ...current, tasks: [nextTask, ...(current.tasks || [])] }));
-    setTaskDraft({ title: "", details: "", date: today() });
-    toast("Task added to To Do.");
+    try {
+      const savedTask = await apiJson("/api/tasks", { method: "POST", body: JSON.stringify(nextTask) });
+      await commit((current) => ({ ...current, tasks: [savedTask, ...(current.tasks || []).filter((item) => item.id !== savedTask.id)] }), { localOnly: true });
+      setTaskDraft({ title: "", details: "", date: today() });
+      toast("Task added to To Do.");
+    } catch (error) {
+      toast(error.message || "Task could not be added. Please try again.", "error");
+    }
   };
 
-  const updateTaskStatus = (taskId, status) => {
+  const updateTaskStatus = async (taskId, status) => {
     const task = scopedTasks.find((item) => item.id === taskId);
     if (!task || task.status === status) return;
     if (!isAdminView && task.employeeId !== employee?.id) return;
-    commit((current) => ({
-      ...current,
-      tasks: (current.tasks || []).map((item) => item.id === taskId ? { ...item, status, updatedAt: new Date().toISOString() } : item)
-    }));
-    toast(`Task moved to ${taskStatusLabel(status)}.`);
+    try {
+      const savedTask = await apiJson(`/api/tasks/${encodeURIComponent(taskId)}`, { method: "PUT", body: JSON.stringify({ ...task, status }) });
+      await commit((current) => ({
+        ...current,
+        tasks: (current.tasks || []).map((item) => item.id === taskId ? savedTask : item)
+      }), { localOnly: true });
+      toast(`Task moved to ${taskStatusLabel(status)}.`);
+    } catch (error) {
+      toast(error.message || "Task could not be updated. Please try again.", "error");
+    }
   };
 
   const deleteTask = async (taskId) => {
@@ -1939,7 +2050,7 @@ function TaskManagerPage({ store, commit, session, currentEmployee }) {
     if (!window.confirm("Delete this task?")) return;
     try {
       await apiJson(`/api/tasks/${encodeURIComponent(taskId)}`, { method: "DELETE" });
-      commit((current) => ({ ...current, tasks: (current.tasks || []).filter((item) => item.id !== taskId) }));
+      await commit((current) => ({ ...current, tasks: (current.tasks || []).filter((item) => item.id !== taskId) }), { localOnly: true });
       toast("Task deleted.");
     } catch (error) {
       toast(error.message || "Task could not be deleted. Please try again.", "error");
@@ -1978,7 +2089,7 @@ function TaskManagerPage({ store, commit, session, currentEmployee }) {
           <button type="button" className="primary-button" onClick={() => window.print()}>Print / Save PDF</button>
         </div>
         <section className="task-print-brand">
-          <img src={inspiteLogoImage} alt="Inspite" />
+          <img src={brandLogoImage} alt={COMPANY_DISPLAY_NAME} />
           <div>
             <h1>Task Consolidated Report</h1>
             <p>{employeeLabel}</p>
@@ -2143,8 +2254,20 @@ function payslipMonthLabel(month) {
   return month ? new Date(`${month}-01T12:00:00`).toLocaleDateString("en-IN", { month: "long", year: "numeric" }) : "";
 }
 
+// Loss-of-pay deduction: basic salary per calendar day x LOP days. Payslips
+// saved before this existed have no lopDeduction and keep their net pay.
+function calculateLopDeduction(basic, lopDays, month) {
+  const days = payslipCalendarDays(month);
+  if (!days || !Number(lopDays)) return 0;
+  return Math.round((Number(basic || 0) / days) * Number(lopDays) * 100) / 100;
+}
+
+function payslipLopDeduction(payslip) {
+  return Number(payslip.lopDeduction || 0);
+}
+
 function payslipNetAmount(payslip) {
-  return Number(payslip.basic || 0) + Number(payslip.allowances || 0) - Number(payslip.deductions || 0);
+  return Number(payslip.basic || 0) + Number(payslip.allowances || 0) - Number(payslip.deductions || 0) - payslipLopDeduction(payslip);
 }
 
 function payslipCalendarDays(month) {
@@ -2161,16 +2284,16 @@ function defaultPayslipPayDate(month) {
 function payslipPaidDays(payslip) {
   return Number.isFinite(Number(payslip.paidDays)) && Number(payslip.paidDays) > 0
     ? Number(payslip.paidDays)
-    : payslipCalendarDays(payslip.month);
+    : Math.max(0, payslipCalendarDays(payslip.month) - Number(payslip.lopDays || 0));
 }
 
 function payslipHtml(payslip) {
-  const logoUrl = new URL(inspiteLogoImage, window.location.origin).href;
+  const logoUrl = new URL(brandLogoImage, window.location.origin).href;
   const allowanceNote = payslip.allowanceNotes ? `<p class="line-note">${escapeHtml(payslip.allowanceNotes)}</p>` : "";
   const deductionNote = payslip.deductionNotes ? `<p class="line-note">${escapeHtml(payslip.deductionNotes)}</p>` : "";
   const notes = payslip.notes ? `<section class="notes"><strong>Payroll Notes</strong><p>${escapeHtml(payslip.notes)}</p></section>` : "";
   const payDate = payslip.payDate || defaultPayslipPayDate(payslip.month);
-  return `<!doctype html><html><head><meta charset="utf-8"><title>Payslip ${escapeHtml(payslipMonthLabel(payslip.month))}</title><style>@page{size:A4;margin:0}*{box-sizing:border-box}html,body{min-height:100%}body{font-family:Inter,Arial,sans-serif;background:#eef3f8;color:#17243a;margin:0;padding:24px;display:flex;justify-content:center}.payslip{width:210mm;min-height:297mm;background:#fff;border:1px solid #d9e3ee;border-radius:12px;padding:15mm;box-shadow:0 16px 38px rgba(22,39,64,.1)}.top{display:flex;justify-content:space-between;gap:28px;align-items:flex-start;padding-bottom:25px;border-bottom:3px solid #1769e0}.brand{display:flex;gap:16px;align-items:center}.brand img{width:154px;height:auto;object-fit:contain}.brand p,.muted{color:#687789;font-size:13px}.period{text-align:right}.period strong{display:block;font-size:18px;color:#132d52}.period p{margin:6px 0 0}.summary{display:grid;grid-template-columns:minmax(0,1.55fr) minmax(190px,.85fr);gap:20px;margin:24px 0}.summary-title{margin:0 0 9px;color:#687789;font-size:11px;font-weight:800;letter-spacing:.08em;text-transform:uppercase}.summary-table{width:100%;border-collapse:collapse;font-size:13px}.summary-table td{padding:4px 0;vertical-align:top}.summary-table td:first-child{width:36%;color:#687789}.summary-table td:nth-child(2){width:16px;color:#687789}.net-summary{background:#edfbf2;border:1px solid #ccefd8;border-left:4px solid #169456;border-radius:8px;padding:16px 18px}.net-summary strong{display:block;color:#12643f;font-size:25px;line-height:1.1}.net-summary span{display:block;color:#526c60;font-size:11px;margin-top:4px}.net-summary hr{border:0;border-top:1px solid #cce6d5;margin:14px 0 10px}.days{display:grid;grid-template-columns:1fr auto;gap:7px;font-size:12px}.days span{margin:0;color:#526c60}.days b{color:#17243a}.amounts{width:100%;border-collapse:collapse;margin-top:4px}.amounts td{padding:15px 14px;border-bottom:1px solid #e2e9f1}.amounts td:last-child{text-align:right;font-weight:700}.total td{background:#eaf7ef;color:#12643f;border-top:2px solid #169456;border-bottom:0;font-size:18px;font-weight:800}.line-note{margin:4px 14px 13px;color:#687789;font-size:12px}.notes{margin-top:26px;padding:16px 18px;border-left:4px solid #1769e0;background:#f7faff;color:#45566d}.notes p{margin:7px 0 0;line-height:1.5}.footer{margin-top:34px;padding-top:16px;border-top:1px solid #e2e9f1;color:#78869a;font-size:11px;text-align:center}@media print{body{background:#fff;padding:0;display:block}.payslip{border:0;box-shadow:none;border-radius:0;padding:15mm}.summary{gap:14px;margin:18px 0}}</style></head><body><main class="payslip"><header class="top"><div class="brand"><img src="${logoUrl}" alt="Inspite Technologies"><div><p class="label">Inspite Technologies</p><p>Salary Payroll</p></div></div><div class="period"><strong>${escapeHtml(payslipMonthLabel(payslip.month))}</strong><p class="muted">Issued ${escapeHtml(billDate(payslip.updatedAt || today()))}</p></div></header><section class="summary"><div><p class="summary-title">Employee Summary</p><table class="summary-table"><tbody><tr><td>Employee Name</td><td>:</td><td>${escapeHtml(payslip.employeeName)}</td></tr><tr><td>Designation</td><td>:</td><td>${escapeHtml(payslip.employeeRole || "Employee")}</td></tr><tr><td>Employee ID</td><td>:</td><td>${escapeHtml(payslip.employeeId)}</td></tr><tr><td>Date of Joining</td><td>:</td><td>${escapeHtml(billDate(payslip.joinedAt) || "--")}</td></tr><tr><td>Pay Period</td><td>:</td><td>${escapeHtml(payslipMonthLabel(payslip.month))}</td></tr><tr><td>Pay Date</td><td>:</td><td>${escapeHtml(billDate(payDate) || "--")}</td></tr></tbody></table></div><aside class="net-summary"><strong>${moneyInr(payslipNetAmount(payslip))}</strong><span>Employee Net Pay</span><hr><div class="days"><span>Paid Days</span><b>${payslipPaidDays(payslip)}</b><span>Leaves Taken</span><b>${Number(payslip.leaveDays || 0)}</b><span>LOP Days</span><b>${Number(payslip.lopDays || 0)}</b></div></aside></section><table class="amounts"><tbody><tr><td>Basic Salary</td><td>${moneyInr(payslip.basic)}</td></tr><tr><td>Allowances</td><td>${moneyInr(payslip.allowances)}</td></tr></tbody></table>${allowanceNote}<table class="amounts"><tbody><tr><td>Deductions</td><td>− ${moneyInr(payslip.deductions)}</td></tr></tbody></table>${deductionNote}<table class="amounts"><tbody><tr class="total"><td>Total Salary (After Deductions)</td><td>${moneyInr(payslipNetAmount(payslip))}</td></tr></tbody></table>${notes}<footer class="footer">This is a system-generated payslip from Inspite Technologies.</footer></main></body></html>`;
+  return `<!doctype html><html><head><meta charset="utf-8"><title>Payslip ${escapeHtml(payslipMonthLabel(payslip.month))}</title><style>@page{size:A4;margin:0}*{box-sizing:border-box}html,body{min-height:100%}body{font-family:Inter,Arial,sans-serif;background:#eef3f8;color:#17243a;margin:0;padding:24px;display:flex;justify-content:center}.payslip{width:210mm;min-height:297mm;background:#fff;border:1px solid #d9e3ee;border-radius:12px;padding:15mm;box-shadow:0 16px 38px rgba(22,39,64,.1)}.top{display:flex;justify-content:space-between;gap:28px;align-items:center;margin:-15mm -15mm 0;padding:10mm 15mm;background:#0b0b0c;border-bottom:3px solid #d4a62a;border-radius:12px 12px 0 0}.top .label{color:#f5c84c;font-weight:800;font-size:16px}.top .brand p,.top .muted{color:#d6cebe}.top .period strong{color:#f5c84c}.brand{display:flex;gap:16px;align-items:center}.brand img{width:120px;height:auto;object-fit:contain}.brand p,.muted{color:#687789;font-size:13px}.period{text-align:right}.period strong{display:block;font-size:18px;color:#132d52}.period p{margin:6px 0 0}.summary{display:grid;grid-template-columns:minmax(0,1.55fr) minmax(190px,.85fr);gap:20px;margin:24px 0}.summary-title{margin:0 0 9px;color:#687789;font-size:11px;font-weight:800;letter-spacing:.08em;text-transform:uppercase}.summary-table{width:100%;border-collapse:collapse;font-size:13px}.summary-table td{padding:4px 0;vertical-align:top}.summary-table td:first-child{width:36%;color:#687789}.summary-table td:nth-child(2){width:16px;color:#687789}.net-summary{background:#edfbf2;border:1px solid #ccefd8;border-left:4px solid #169456;border-radius:8px;padding:16px 18px}.net-summary strong{display:block;color:#12643f;font-size:25px;line-height:1.1}.net-summary span{display:block;color:#526c60;font-size:11px;margin-top:4px}.net-summary hr{border:0;border-top:1px solid #cce6d5;margin:14px 0 10px}.days{display:grid;grid-template-columns:1fr auto;gap:7px;font-size:12px}.days span{margin:0;color:#526c60}.days b{color:#17243a}.amounts{width:100%;border-collapse:collapse;margin-top:4px}.amounts td{padding:15px 14px;border-bottom:1px solid #e2e9f1}.amounts td:last-child{text-align:right;font-weight:700}.total td{background:#eaf7ef;color:#12643f;border-top:2px solid #169456;border-bottom:0;font-size:18px;font-weight:800}.line-note{margin:4px 14px 13px;color:#687789;font-size:12px}.notes{margin-top:26px;padding:16px 18px;border-left:4px solid #b8892b;background:#fbf7ec;color:#45566d}.notes p{margin:7px 0 0;line-height:1.5}.footer{margin-top:34px;padding-top:16px;border-top:1px solid #e2e9f1;color:#78869a;font-size:11px;text-align:center}@media print{body{background:#fff;padding:0;display:block;-webkit-print-color-adjust:exact;print-color-adjust:exact}.payslip{border:0;box-shadow:none;border-radius:0;padding:15mm}.top{border-radius:0}.summary{gap:14px;margin:18px 0}}</style></head><body><main class="payslip"><header class="top"><div class="brand"><img src="${logoUrl}" alt="${escapeHtml(COMPANY_DISPLAY_NAME)}"><div><p class="label">${escapeHtml(COMPANY_DISPLAY_NAME)}</p><p>Salary Payroll</p></div></div><div class="period"><strong>${escapeHtml(payslipMonthLabel(payslip.month))}</strong><p class="muted">Issued ${escapeHtml(billDate(payslip.updatedAt || today()))}</p></div></header><section class="summary"><div><p class="summary-title">Employee Summary</p><table class="summary-table"><tbody><tr><td>Employee Name</td><td>:</td><td>${escapeHtml(payslip.employeeName)}</td></tr><tr><td>Designation</td><td>:</td><td>${escapeHtml(payslip.employeeRole || "Employee")}</td></tr><tr><td>Employee ID</td><td>:</td><td>${escapeHtml(payslip.employeeId)}</td></tr><tr><td>Date of Joining</td><td>:</td><td>${escapeHtml(billDate(payslip.joinedAt) || "--")}</td></tr><tr><td>Pay Period</td><td>:</td><td>${escapeHtml(payslipMonthLabel(payslip.month))}</td></tr><tr><td>Pay Date</td><td>:</td><td>${escapeHtml(billDate(payDate) || "--")}</td></tr></tbody></table></div><aside class="net-summary"><strong>${moneyInr(payslipNetAmount(payslip))}</strong><span>Employee Net Pay</span><hr><div class="days"><span>Paid Days</span><b>${payslipPaidDays(payslip)}</b><span>Leaves Taken</span><b>${Number(payslip.leaveDays || 0)}</b><span>LOP Days</span><b>${Number(payslip.lopDays || 0)}</b></div></aside></section><table class="amounts"><tbody><tr><td>Basic Salary</td><td>${moneyInr(payslip.basic)}</td></tr><tr><td>Allowances</td><td>${moneyInr(payslip.allowances)}</td></tr></tbody></table>${allowanceNote}<table class="amounts"><tbody><tr><td>Deductions</td><td>− ${moneyInr(payslip.deductions)}</td></tr></tbody></table>${deductionNote}${payslipLopDeduction(payslip) ? `<table class="amounts"><tbody><tr><td>Loss of Pay (${Number(payslip.lopDays || 0)} day${Number(payslip.lopDays || 0) === 1 ? "" : "s"})</td><td>− ${moneyInr(payslipLopDeduction(payslip))}</td></tr></tbody></table>` : ""}<table class="amounts"><tbody><tr class="total"><td>Total Salary (After Deductions)</td><td>${moneyInr(payslipNetAmount(payslip))}</td></tr></tbody></table>${notes}<footer class="footer">This is a system-generated payslip from ${escapeHtml(COMPANY_DISPLAY_NAME)}.</footer></main></body></html>`;
 }
 
 function openPayslipPreview(payslip) {
@@ -2210,35 +2333,38 @@ async function downloadPayslip(payslip) {
 
   pdf.setFillColor(255, 255, 255);
   pdf.rect(0, 0, pageWidth, pdf.internal.pageSize.getHeight(), "F");
+  // Black brand band: the Prontotech logo is gold on black.
+  pdf.setFillColor(11, 11, 12);
+  pdf.rect(0, 0, pageWidth, 33, "F");
   try {
-    const response = await fetch(inspiteLogoImage);
+    const response = await fetch(brandLogoImage);
     if (response.ok) {
       const logoData = await fileToDataUrl(await response.blob());
-      pdf.addImage(logoData, "PNG", margin, 13, 48, 15);
+      pdf.addImage(logoData, "PNG", margin, 5, 35, 23);
     }
   } catch {
     // The PDF remains valid even if the optional logo asset cannot be loaded.
   }
 
-  pdf.setTextColor(19, 45, 82);
+  pdf.setTextColor(245, 200, 76);
   pdf.setFont("helvetica", "bold");
   pdf.setFontSize(15);
-  pdf.text("Inspite Technologies", margin + 53, 19);
+  pdf.text(COMPANY_DISPLAY_NAME, margin + 40, 16);
   pdf.setFont("helvetica", "normal");
   pdf.setFontSize(10);
-  pdf.setTextColor(104, 119, 137);
-  pdf.text("Salary Payroll", margin + 53, 25);
+  pdf.setTextColor(214, 206, 190);
+  pdf.text("Salary Payroll", margin + 40, 23);
   pdf.setFont("helvetica", "bold");
   pdf.setFontSize(14);
-  pdf.setTextColor(19, 45, 82);
-  pdf.text(payslipMonthLabel(payslip.month), right, 19, { align: "right" });
+  pdf.setTextColor(245, 200, 76);
+  pdf.text(payslipMonthLabel(payslip.month), right, 16, { align: "right" });
   pdf.setFont("helvetica", "normal");
   pdf.setFontSize(9);
-  pdf.setTextColor(104, 119, 137);
-  pdf.text(`Issued ${billDate(payslip.updatedAt || today())}`, right, 25, { align: "right" });
-  pdf.setDrawColor(23, 105, 224);
+  pdf.setTextColor(214, 206, 190);
+  pdf.text(`Issued ${billDate(payslip.updatedAt || today())}`, right, 23, { align: "right" });
+  pdf.setDrawColor(212, 166, 42);
   pdf.setLineWidth(0.9);
-  pdf.line(margin, 34, right, 34);
+  pdf.line(0, 33, pageWidth, 33);
 
   const summaryY = 43;
   const netWidth = 57;
@@ -2312,15 +2438,17 @@ async function downloadPayslip(payslip) {
     pdf.text(pdf.splitTextToSize(payslip.deductionNotes, contentWidth - 12), margin + 6, y);
     y += 10;
   }
+  if (payslipLopDeduction(payslip)) {
+    drawRow(`Loss of Pay (${Number(payslip.lopDays || 0)} days)`, `- ${moneyInr(payslipLopDeduction(payslip))}`, y); y += 12;
+  }
   drawRow("Total Salary (After Deductions)", moneyInr(payslipNetAmount(payslip)), y, { accent: true });
   y += 18;
   if (payslip.notes) {
     const noteLines = pdf.splitTextToSize(payslip.notes, contentWidth - 14);
     const noteHeight = Math.max(20, 11 + (noteLines.length * 5));
-    pdf.setFillColor(247, 250, 255);
-    pdf.setDrawColor(23, 105, 224);
+    pdf.setFillColor(184, 137, 43);
     pdf.rect(margin, y, 1.5, noteHeight, "F");
-    pdf.setFillColor(247, 250, 255);
+    pdf.setFillColor(251, 247, 236);
     pdf.rect(margin + 1.5, y, contentWidth - 1.5, noteHeight, "F");
     pdf.setFont("helvetica", "bold");
     pdf.setFontSize(9);
@@ -2334,7 +2462,7 @@ async function downloadPayslip(payslip) {
   pdf.setFont("helvetica", "normal");
   pdf.setFontSize(8);
   pdf.setTextColor(120, 134, 154);
-  pdf.text("This is a system-generated payslip from Inspite Technologies.", pageWidth / 2, 280, { align: "center" });
+  pdf.text(`This is a system-generated payslip from ${COMPANY_DISPLAY_NAME}.`, pageWidth / 2, 280, { align: "center" });
   pdf.save(`payslip-${payslip.employeeName}-${payslip.month}.pdf`.replace(/[^a-z0-9._-]+/gi, "-"));
 }
 
@@ -2363,7 +2491,11 @@ function PayslipManagerPage({ store, commit, createdBy, canVerify = false }) {
     if (!selectedEmployee || !form.month) { toast("Select an employee and salary month.", "error"); return; }
     const duplicate = slips.find((item) => item.employeeId === selectedEmployee.id && item.month === form.month && item.id !== editingId);
     if (duplicate) { toast("A payslip already exists for this employee and month. Edit it instead.", "error"); return; }
-    const payslip = { id: editingId || uid("PAY"), employeeId: selectedEmployee.id, employeeName: selectedEmployee.name, employeeRole: selectedEmployee.role, department: selectedEmployee.department, joinedAt: selectedEmployee.joinedAt || "", month: form.month, payDate: form.payDate, paidDays: Number(form.paidDays || 0), leaveDays: Number(form.leaveDays || 0), lopDays: Number(form.lopDays || 0), basic: Number(form.basic || 0), allowances: Number(form.allowances || 0), allowanceNotes: String(form.allowanceNotes || "").trim(), deductions: Number(form.deductions || 0), deductionNotes: String(form.deductionNotes || "").trim(), notes: String(form.notes || "").trim(), createdBy, updatedAt: new Date().toISOString() };
+    const calendarDays = payslipCalendarDays(form.month);
+    if (Number(form.paidDays || 0) + Number(form.lopDays || 0) > calendarDays) { toast(`Paid days plus LOP days cannot exceed ${calendarDays} days in this month.`, "error"); return; }
+    const lopDeduction = calculateLopDeduction(form.basic, form.lopDays, form.month);
+    if (Number(form.basic || 0) + Number(form.allowances || 0) - Number(form.deductions || 0) - lopDeduction < 0) { toast("Deductions cannot be more than the salary.", "error"); return; }
+    const payslip = { id: editingId || uid("PAY"), employeeId: selectedEmployee.id, employeeName: selectedEmployee.name, employeeRole: selectedEmployee.role, department: selectedEmployee.department, joinedAt: selectedEmployee.joinedAt || "", month: form.month, payDate: form.payDate, paidDays: Number(form.paidDays || 0), leaveDays: Number(form.leaveDays || 0), lopDays: Number(form.lopDays || 0), lopDeduction, basic: Number(form.basic || 0), allowances: Number(form.allowances || 0), allowanceNotes: String(form.allowanceNotes || "").trim(), deductions: Number(form.deductions || 0), deductionNotes: String(form.deductionNotes || "").trim(), notes: String(form.notes || "").trim(), createdBy, updatedAt: new Date().toISOString() };
     try {
       const savedPayslip = await apiJson(editingId ? `/api/payslips/${encodeURIComponent(editingId)}` : "/api/payslips", { method: editingId ? "PUT" : "POST", body: JSON.stringify(payslip) });
       commit((current) => ({ ...current, payslips: [savedPayslip, ...(current.payslips || []).filter((item) => item.id !== savedPayslip.id)] }));
@@ -2375,7 +2507,7 @@ function PayslipManagerPage({ store, commit, createdBy, canVerify = false }) {
   const edit = (payslip) => { setEditingId(payslip.id); setForm({ employeeId: payslip.employeeId, month: payslip.month, payDate: payslip.payDate || defaultPayslipPayDate(payslip.month), paidDays: payslipPaidDays(payslip), leaveDays: Number(payslip.leaveDays || 0), lopDays: Number(payslip.lopDays || 0), basic: payslip.basic, allowances: payslip.allowances, allowanceNotes: payslip.allowanceNotes || "", deductions: payslip.deductions, deductionNotes: payslip.deductionNotes || "", notes: payslip.notes || "" }); window.scrollTo({ top: 0, behavior: "smooth" }); };
   const remove = async (id) => { if (!window.confirm("Delete this payslip?")) return; try { await apiJson(`/api/payslips/${encodeURIComponent(id)}`, { method: "DELETE" }); commit((current) => ({ ...current, payslips: (current.payslips || []).filter((item) => item.id !== id) })); toast("Payslip deleted."); } catch (error) { toast(error.message || "Could not delete the payslip.", "error"); } };
   const verify = async (id) => { if (!window.confirm("Mark this payslip as verified?")) return; try { const savedPayslip = await apiJson(`/api/payslips/${encodeURIComponent(id)}/verify`, { method: "PATCH" }); commit((current) => ({ ...current, payslips: [savedPayslip, ...(current.payslips || []).filter((item) => item.id !== savedPayslip.id)] })); toast("Payslip verified."); } catch (error) { toast(error.message || "Could not verify the payslip.", "error"); } };
-  return <DashboardGrid><Panel title={editingId ? "Update Payslip" : "Generate Monthly Payslip"} className="full-row-panel"><form className="form-grid payslip-form" onSubmit={save}><label>Employee<select value={form.employeeId} onChange={(event) => chooseEmployee(event.target.value)}><option value="">Select employee</option>{employees.map((employee) => <option key={employee.id} value={employee.id}>{employee.name}</option>)}</select></label><label>Salary Month<input type="month" value={form.month} onChange={(event) => update("month", event.target.value)} /></label><label>Pay Date<input type="date" value={form.payDate} onChange={(event) => update("payDate", event.target.value)} /></label><label>Paid Days<input type="number" min="0" step="0.5" value={form.paidDays} onChange={(event) => update("paidDays", event.target.value)} /></label><label>Leaves Taken<input type="number" min="0" step="0.5" value={form.leaveDays} onChange={(event) => update("leaveDays", event.target.value)} /></label><label>LOP Days<input type="number" min="0" step="0.5" value={form.lopDays} onChange={(event) => update("lopDays", event.target.value)} /></label><label>Basic Salary<input type="number" min="0" value={form.basic} onChange={(event) => update("basic", event.target.value)} /></label><label>Allowances<input type="number" min="0" value={form.allowances} onChange={(event) => update("allowances", event.target.value)} /></label><label>Allowance Reason / Details<input value={form.allowanceNotes} onChange={(event) => update("allowanceNotes", event.target.value)} placeholder="e.g. Travel allowance" /></label><label>Deductions<input type="number" min="0" value={form.deductions} onChange={(event) => update("deductions", event.target.value)} /></label><label>Deduction Reason / Details<input value={form.deductionNotes} onChange={(event) => update("deductionNotes", event.target.value)} placeholder="e.g. Professional tax" /></label><Metric label="Net Pay" value={moneyInr(Number(form.basic || 0) + Number(form.allowances || 0) - Number(form.deductions || 0))} /><label className="wide-input">Notes<textarea value={form.notes} onChange={(event) => update("notes", event.target.value)} placeholder="Optional payroll note" /></label><button type="submit" className="primary-button">{editingId ? "Update Payslip" : "Save Payslip"}</button>{editingId ? <button type="button" className="secondary-button" onClick={() => { setEditingId(null); setForm(blankForm()); }}>Cancel</button> : null}</form></Panel><Panel title="Issued Payslips" className="full-row-panel"><PayslipTable payslips={slips} canManage canVerify={canVerify} onEdit={edit} onDelete={remove} onVerify={verify} /></Panel></DashboardGrid>;
+  return <DashboardGrid><Panel title={editingId ? "Update Payslip" : "Generate Monthly Payslip"} className="full-row-panel"><form className="form-grid payslip-form" onSubmit={save}><label>Employee<select value={form.employeeId} onChange={(event) => chooseEmployee(event.target.value)}><option value="">Select employee</option>{employees.map((employee) => <option key={employee.id} value={employee.id}>{employee.name}</option>)}</select></label><label>Salary Month<input type="month" value={form.month} onChange={(event) => update("month", event.target.value)} /></label><label>Pay Date<input type="date" value={form.payDate} onChange={(event) => update("payDate", event.target.value)} /></label><label>Paid Days<input type="number" min="0" step="0.5" value={form.paidDays} onChange={(event) => update("paidDays", event.target.value)} /></label><label>Leaves Taken<input type="number" min="0" step="0.5" value={form.leaveDays} onChange={(event) => update("leaveDays", event.target.value)} /></label><label>LOP Days<input type="number" min="0" step="0.5" value={form.lopDays} onChange={(event) => update("lopDays", event.target.value)} /></label><label>Basic Salary<input type="number" min="0" value={form.basic} onChange={(event) => update("basic", event.target.value)} /></label><label>Allowances<input type="number" min="0" value={form.allowances} onChange={(event) => update("allowances", event.target.value)} /></label><label>Allowance Reason / Details<input value={form.allowanceNotes} onChange={(event) => update("allowanceNotes", event.target.value)} placeholder="e.g. Travel allowance" /></label><label>Deductions<input type="number" min="0" value={form.deductions} onChange={(event) => update("deductions", event.target.value)} /></label><label>Deduction Reason / Details<input value={form.deductionNotes} onChange={(event) => update("deductionNotes", event.target.value)} placeholder="e.g. Professional tax" /></label><Metric label={Number(form.lopDays || 0) ? `Net Pay (after ${moneyInr(calculateLopDeduction(form.basic, form.lopDays, form.month))} LOP)` : "Net Pay"} value={moneyInr(Number(form.basic || 0) + Number(form.allowances || 0) - Number(form.deductions || 0) - calculateLopDeduction(form.basic, form.lopDays, form.month))} /><label className="wide-input">Notes<textarea value={form.notes} onChange={(event) => update("notes", event.target.value)} placeholder="Optional payroll note" /></label><button type="submit" className="primary-button">{editingId ? "Update Payslip" : "Save Payslip"}</button>{editingId ? <button type="button" className="secondary-button" onClick={() => { setEditingId(null); setForm(blankForm()); }}>Cancel</button> : null}</form></Panel><Panel title="Issued Payslips" className="full-row-panel"><PayslipTable payslips={slips} canManage canVerify={canVerify} onEdit={edit} onDelete={remove} onVerify={verify} /></Panel></DashboardGrid>;
 }
 
 function PayslipTable({ payslips, canManage = false, canVerify = false, onEdit, onDelete, onVerify }) {
@@ -2408,7 +2540,7 @@ function blankBill(store) {
     placeOfSupply: "Outside India",
     currency: "USD",
     serviceMonth: "",
-    companyName: "Inspite Technologies Private Limited",
+    companyName: COMPANY_LEGAL_NAME,
     companyAddress: "Thapasya Building, Thapasya Rd, Infopark Campus, Infopark, Kochi, Kakkanad, Kerala 682042, India",
     companySummary: "Software development, AI infrastructure & cloud engineering services.",
     bankDetails: "Bank transfer details can be shared with the client separately.",
@@ -2428,7 +2560,7 @@ function normalizeBillForSave(bill, createdBy) {
     clientAddress: String(bill.clientAddress || "").trim(),
     billingPeriod: String(bill.billingPeriod || "").trim(),
     serviceMonth: String(bill.serviceMonth || "").trim(),
-    companyName: String(bill.companyName || "Inspite Technologies Private Limited").trim(),
+    companyName: String(bill.companyName || COMPANY_LEGAL_NAME).trim(),
     companyAddress: String(bill.companyAddress || "").trim(),
     companySummary: String(bill.companySummary || "").trim(),
     bankDetails: String(bill.bankDetails || "").trim(),
@@ -2477,10 +2609,10 @@ function invoiceHtml(bill) {
     .invoice{width:210mm;min-height:297mm;margin:24px auto;background:#fff;padding:13mm 12mm 7mm;box-sizing:border-box;border:1px solid #d7e0eb;font-size:101.5%}
     header{display:grid;grid-template-columns:minmax(0,1fr) 42mm;gap:22mm;align-items:start}
     h1{margin:0;color:#202431;font-size:30px;line-height:1;font-weight:800;letter-spacing:0;text-align:left}
-    h2{font-size:8px;text-transform:uppercase;letter-spacing:.32em;color:#bd2398;margin:0 0 4px}
+    h2{font-size:8px;text-transform:uppercase;letter-spacing:.32em;color:#a8791a;margin:0 0 4px}
     p{margin:2px 0;line-height:1.45}
     .brand{display:grid;gap:9mm;color:#687184;font-size:9px}
-    .brand img{width:50mm;height:auto}
+    .brand img{width:42mm;height:auto;border-radius:6px;background:#000}
     .company strong{display:block;color:#202431;font-size:9px;margin-bottom:3px}
     .invoice-title{display:grid;gap:4px;justify-items:start}
     .invoice-title p{color:#687184;font-size:9px}
@@ -2491,17 +2623,17 @@ function invoiceHtml(bill) {
     .meta strong{text-align:left}
     .totals span{color:#687184;text-align:right}
     .totals strong{text-align:right}
-    .divider{height:2px;margin:9mm 0 5mm;border-radius:999px;background:linear-gradient(90deg,#bd2398,#3b78bf)}
+    .divider{height:2px;margin:9mm 0 5mm;border-radius:999px;background:linear-gradient(90deg,#a8791a,#0b0b0c)}
     .section-grid{display:grid;grid-template-columns:1fr 1fr;gap:5mm;margin:0 0 5mm}
-    .box{border:1px solid #e5dceb;border-radius:8px;padding:5mm;min-height:24mm}
+    .box{border:1px solid #eadfc4;border-radius:8px;padding:5mm;min-height:24mm}
     .box strong{font-size:9px;color:#202431}
     .box p{color:#4f5a6d;font-size:8px}
-    .amount-due{background:linear-gradient(90deg,#fbedf8,#eef5ff);border:1px solid #e5dceb;border-radius:8px;padding:5mm;margin:0 0 5mm;display:grid;grid-template-columns:1fr auto;gap:12px;align-items:center}
-    .amount-copy strong{display:block;color:#bd2398;font-size:8px;letter-spacing:.32em;margin-bottom:2px;text-transform:uppercase}
+    .amount-due{background:linear-gradient(90deg,#fbf3dc,#f6f1e6);border:1px solid #eadfc4;border-radius:8px;padding:5mm;margin:0 0 5mm;display:grid;grid-template-columns:1fr auto;gap:12px;align-items:center}
+    .amount-copy strong{display:block;color:#a8791a;font-size:8px;letter-spacing:.32em;margin-bottom:2px;text-transform:uppercase}
     .amount-copy span{color:#4f5a6d;font-size:8px}
     .amount-total{text-align:right}
     .amount-total strong{display:inline-block;color:#202431;font-size:22px;line-height:1}
-    .amount-total em{color:#3b78bf;font-style:normal;font-weight:800;font-size:9px;margin-left:5px}
+    .amount-total em{color:#0b0b0c;font-style:normal;font-weight:800;font-size:9px;margin-left:5px}
     .amount-total span{display:block;color:#687184;font-size:8px;margin-top:4px}
     table{width:100%;border-collapse:collapse;margin-top:2mm;font-size:7px}
     th{color:#687184;font-size:6px;letter-spacing:.22em;text-align:left;text-transform:uppercase;padding:3mm 0;border-bottom:1px solid #e3e9f1}
@@ -2509,22 +2641,22 @@ function invoiceHtml(bill) {
     td p{color:#59667a;margin-top:2px}
     .amount{text-align:right;white-space:nowrap;width:34mm}
     .amount span{display:block;color:#687184;font-size:6px;margin-top:1px}
-    .totals{margin-left:auto;width:45mm;margin-top:5mm;font-size:7px;border-bottom:2px solid #bd2398}
-    .grand{font-size:13px;font-weight:700;color:#bd2398}
+    .totals{margin-left:auto;width:45mm;margin-top:5mm;font-size:7px;border-bottom:2px solid #a8791a}
+    .grand{font-size:13px;font-weight:700;color:#a8791a}
     footer{display:grid;grid-template-columns:1fr 1fr;gap:18mm;margin-top:8mm;padding-top:5mm}
     footer p{font-size:6px;color:#4f5a6d}
     .signature{margin-top:5mm;text-align:center;color:#59667a;font-size:6px}
-    @media print{body{background:#fff}.invoice{margin:0;border:0}.no-print{display:none}}
+    @media print{body{background:#fff;-webkit-print-color-adjust:exact;print-color-adjust:exact}.invoice{margin:0;border:0}.no-print{display:none}}
   </style>
 </head>
 <body>
   <main class="invoice">
     <header>
       <div class="brand">
-        <img src="${inspiteLogoImage}" alt="Inspite">
+        <img src="${brandLogoImage}" alt="${escapeHtml(COMPANY_DISPLAY_NAME)}">
         <p>${escapeHtml(bill.companySummary || "Software development, AI infrastructure & cloud engineering services.")}</p>
         <div class="company">
-          <strong>${escapeHtml(bill.companyName || "Inspite Technologies Private Limited")}</strong>
+          <strong>${escapeHtml(bill.companyName || COMPANY_LEGAL_NAME)}</strong>
           <p>${escapeHtml(bill.companyAddress || "").replace(/\n/g, "<br>")}</p>
         </div>
       </div>
@@ -2579,7 +2711,7 @@ function invoiceHtml(bill) {
       <div><h2>Payment Terms</h2><p>${escapeHtml(bill.paymentTerms)}</p></div>
       <div><h2>Bank / Notes</h2><p>${escapeHtml(bill.bankDetails)}</p><p>${escapeHtml(bill.notes)}</p></div>
     </footer>
-    <div class="signature">For Inspite Technologies Private Limited</div>
+    <div class="signature">For ${escapeHtml(bill.companyName || COMPANY_LEGAL_NAME)}</div>
   </main>
 </body>
 </html>`;
@@ -2722,7 +2854,7 @@ function CashbookPage({ store, createdBy, onSaveEntry, onDeleteEntry }) {
     }
     const backup = {
       exportedAt: new Date().toISOString(),
-      application: "Inspite People Cashbook",
+      application: "Prontotech People Cashbook",
       entryCount: entries.length,
       entries
     };
@@ -2730,19 +2862,24 @@ function CashbookPage({ store, createdBy, onSaveEntry, onDeleteEntry }) {
     const backupUrl = URL.createObjectURL(backupBlob);
     const downloadLink = document.createElement("a");
     downloadLink.href = backupUrl;
-    downloadLink.download = `inspite-cashbook-backup-${today()}.json`;
+    downloadLink.download = `prontotech-cashbook-backup-${today()}.json`;
     document.body.appendChild(downloadLink);
     downloadLink.click();
     downloadLink.remove();
     URL.revokeObjectURL(backupUrl);
-    localStorage.setItem("inspite-cashbook-backup", JSON.stringify(backup));
+    try {
+      localStorage.setItem(CASHBOOK_BACKUP_KEY, JSON.stringify(backup));
+    } catch {
+      // The browser copy is optional (storage may be full); the download and
+      // the server backup below still run.
+    }
     try {
       const result = await apiJson("/api/cashbook/backup", { method: "POST" });
       toast(`${result.count || entries.length} cashbook entries backed up and downloaded.`);
     } catch (error) {
       // The downloadable file and device copy have already been created, so a
       // temporary server issue cannot leave the user without a usable backup.
-      toast("Cashbook backup downloaded and saved on this device. MongoDB backup will retry on the next save.");
+      toast("Cashbook backup downloaded. The server backup did not complete; please try again later.", "error");
     }
   };
 
@@ -2875,7 +3012,6 @@ function CashbookPage({ store, createdBy, onSaveEntry, onDeleteEntry }) {
         </div>
       </Panel>
       {billPreview ? <div className="receipt-modal-backdrop" role="presentation" onClick={closeBillPreview}><section className="receipt-modal" role="dialog" aria-modal="true" aria-label={`Bill: ${billPreview.name}`} onClick={(event) => event.stopPropagation()}><header><div><h2>Attached Bill</h2><p>{billPreview.name}</p></div><button className="icon-action" type="button" aria-label="Close bill" onClick={closeBillPreview}>×</button></header><div className="receipt-preview-frame">{billPreview.type.startsWith("image/") ? <img src={billPreview.dataUrl} alt={billPreview.name} /> : <iframe title={billPreview.name} src={billPreview.dataUrl} />}</div><div className="modal-form-actions"><a className="secondary-button" href={billPreview.dataUrl} download={billPreview.name}>Download Bill</a><button className="primary-button" type="button" onClick={closeBillPreview}>Close</button></div></section></div> : null}
-      {reportOpen ? <div className="receipt-modal-backdrop" role="presentation" onClick={() => setReportOpen(false)}><section className="receipt-modal cashbook-report-modal" role="dialog" aria-modal="true" aria-label="Cashbook report" onClick={(event) => event.stopPropagation()}><header><div><h2>Cashbook Report</h2><p>Review transactions and download the selected period.</p></div><button className="icon-action" type="button" onClick={() => setReportOpen(false)}>×</button></header><div className="cashbook-filters"><label>From<input type="date" value={fromDate} onChange={(event) => setFromDate(event.target.value)} /></label><label>To<input type="date" value={toDate} onChange={(event) => setToDate(event.target.value)} /></label></div><div className="cashbook-summary"><Metric label="Total In" value={moneyInr(cashbookTotals(reportEntries).in)} /><Metric label="Total Out" value={moneyInr(cashbookTotals(reportEntries).out)} /><Metric label="Net Balance" value={moneyInr(cashbookTotals(reportEntries).in - cashbookTotals(reportEntries).out)} /></div><div className="modal-form-actions"><button className="secondary-button" type="button" onClick={downloadReport}>Download Excel</button><button className="primary-button" type="button" onClick={printReport}>Print / Save PDF</button></div></section></div> : null}
     </DashboardGrid>
   );
 }
@@ -2956,7 +3092,7 @@ function CashbookReportPage({ entries, onBack }) {
           <button type="button" className="primary-button" onClick={() => window.print()}>Print / Save PDF</button>
         </div>
         <section className="cashbook-print-brand">
-          <img src={inspiteLogoImage} alt="Inspite" />
+          <img src={brandLogoImage} alt={COMPANY_DISPLAY_NAME} />
           <div>
             <h1>Cashbook Report</h1>
             <p>My Business</p>
@@ -3032,17 +3168,23 @@ function BillingPage({ store, commit, createdBy }) {
     items: current.items.length === 1 ? current.items : current.items.filter((item) => item.id !== id)
   }));
 
-  const saveBill = (event) => {
+  const saveBill = async (event) => {
     event.preventDefault();
     if (!String(bill.invoiceNo || "").trim() || !String(bill.clientName || "").trim() || !bill.items.some((item) => String(item.description || "").trim())) {
       toast("Enter invoice number, client, and at least one bill item.", "error");
       return;
     }
     const savedBill = normalizeBillForSave(bill, createdBy);
-    commit((current) => ({
+    const invoiceKey = String(savedBill.invoiceNo || "").trim().toLowerCase();
+    if ((store.bills || []).some((item) => item.id !== savedBill.id && String(item.invoiceNo || "").trim().toLowerCase() === invoiceKey)) {
+      toast(`Invoice number ${savedBill.invoiceNo} is already used. Choose another number.`, "error");
+      return;
+    }
+    const saved = await commit((current) => ({
       ...current,
       bills: [savedBill, ...(current.bills || []).filter((item) => item.id !== savedBill.id)]
     }));
+    if (!saved) return;
     setPreviewBill(savedBill);
     setBill(blankBill({ ...store, bills: [savedBill, ...(store.bills || [])] }));
     toast("Bill saved.");
@@ -3056,10 +3198,10 @@ function BillingPage({ store, commit, createdBy }) {
     if (!window.confirm("Delete this bill from the billing records?")) return;
     try {
       await apiJson(`/api/bills/${encodeURIComponent(billId)}`, { method: "DELETE" });
-      commit((current) => ({
+      await commit((current) => ({
         ...current,
         bills: (current.bills || []).filter((item) => item.id !== billId)
-      }));
+      }), { localOnly: true });
       toast("Bill deleted.");
     } catch (error) {
       toast(error.message || "Bill could not be deleted. Please try again.", "error");
@@ -3165,33 +3307,26 @@ function BillPreviewModal({ bill, onClose }) {
   );
 }
 
-function AddLoginPanel({ commit }) {
+function AddLoginPanel({ onAddLogin }) {
   const blankLogin = { name: "", email: "", accessRole: "employee" };
   const [login, setLogin] = useState(blankLogin);
+  const [saving, setSaving] = useState(false);
 
-  const addLogin = (event) => {
+  const addLogin = async (event) => {
     event.preventDefault();
+    if (saving) return;
     if (!login.name.trim() || !login.email.trim()) {
       toast("Enter name and email before adding login.", "error");
       return;
     }
-    const loginRecord = {
-      id: uid("LOGIN"),
+    setSaving(true);
+    const saved = await onAddLogin({
       name: login.name.trim(),
       email: login.email.trim().toLowerCase(),
-      accessRole: login.accessRole,
-      status: "Active"
-    };
-    const employeeProfile = employeeProfileFromLogin(loginRecord);
-    commit((current) => ({
-      ...current,
-      logins: [loginRecord, ...(current.logins || [])],
-      employees: employeeProfile && !(current.employees || []).some((employee) => employee.email?.trim().toLowerCase() === employeeProfile.email)
-        ? [employeeProfile, ...(current.employees || [])]
-        : current.employees
-    }));
-    toast("Login access added.");
-    setLogin(blankLogin);
+      accessRole: login.accessRole
+    });
+    setSaving(false);
+    if (saved) setLogin(blankLogin);
   };
 
   return (
@@ -3204,7 +3339,7 @@ function AddLoginPanel({ commit }) {
           <option value="hr">HR / Accountant dashboard</option>
           <option value="employee">Employee dashboard</option>
         </select>
-        <button className="primary-button">Add Login</button>
+        <button className="primary-button" disabled={saving}>{saving ? "Adding..." : "Add Login"}</button>
       </form>
     </Panel>
   );
@@ -3214,14 +3349,15 @@ function LoginAccessTable({ logins, commit, onDeleteLogin, className = "" }) {
   const [editingLogin, setEditingLogin] = useState(null);
 
   const resetLoginPassword = async (login) => {
-    const confirmed = window.confirm(`Reset password for ${login.email} to the initial password?`);
+    const confirmed = window.confirm(`Reset the password for ${login.email}? They will be signed out and get a new temporary password.`);
     if (!confirmed) return;
     try {
       const payload = await apiJson("/api/auth/reset-password", {
         method: "POST",
         body: JSON.stringify({ email: login.email, role: login.accessRole })
       });
-      toast(`Password reset. Initial password: ${payload.initialPassword}`);
+      toast("Password reset.");
+      showTemporaryPassword(payload.email, payload.temporaryPassword);
     } catch (error) {
       toast(error.message || "Password reset failed.", "error");
     }
@@ -3237,15 +3373,25 @@ function LoginAccessTable({ logins, commit, onDeleteLogin, className = "" }) {
     }
   };
 
-  const updateLogin = (updatedLogin) => {
-    commit((current) => ({
-      ...current,
-      logins: (current.logins || []).map((login) => (
-        login.id === updatedLogin.id ? updatedLogin : login
-      ))
-    }));
-    setEditingLogin(null);
-    toast("Login access updated.");
+  const updateLogin = async (updatedLogin) => {
+    try {
+      const saved = await apiJson(`/api/logins/${encodeURIComponent(updatedLogin.id)}`, {
+        method: "PUT",
+        body: JSON.stringify(updatedLogin)
+      });
+      await commit((current) => ({
+        ...current,
+        logins: (current.logins || []).map((login) => (
+          login.id === saved.login.id ? saved.login : login
+        )),
+        employees: saved.employees || current.employees
+      }), { localOnly: true });
+      setEditingLogin(null);
+      toast("Login access updated.");
+      showTemporaryPassword(saved.login?.email, saved.temporaryPassword);
+    } catch (error) {
+      toast(error.message || "Login access could not be updated. Please try again.", "error");
+    }
   };
 
   if (!logins.length) return <Panel title="Login Access" className={className}><p className="empty-note">No login access added yet.</p></Panel>;
@@ -3399,14 +3545,15 @@ function AddEmployeePanel({ commit }) {
     }
   };
 
-  const addEmployee = (event) => {
+  const [savingEmployee, setSavingEmployee] = useState(false);
+  const addEmployee = async (event) => {
     event.preventDefault();
+    if (savingEmployee) return;
     if (!employee.name.trim() || !employee.email.trim()) {
       toast("Enter employee name and email.", "error");
       return;
     }
     const nextEmployee = {
-      id: uid("EMP"),
       name: employee.name.trim(),
       email: employee.email.trim().toLowerCase(),
       accessRole: employee.accessRole,
@@ -3428,26 +3575,22 @@ function AddEmployeePanel({ commit }) {
       aadhaarDocument: employee.aadhaarDocument,
       status: "Active"
     };
-    commit((current) => ({
-      ...current,
-      employees: [
-        nextEmployee,
-        ...(current.employees || [])
-      ],
-      logins: [
-        {
-          id: uid("LOGIN"),
-          name: nextEmployee.name,
-          email: nextEmployee.email,
-          accessRole: nextEmployee.accessRole,
-          employeeId: nextEmployee.id,
-          status: "Active"
-        },
-        ...(current.logins || []).filter((login) => login.email?.toLowerCase() !== nextEmployee.email)
-      ]
-    }));
-    toast("Employee added to directory.");
-    setEmployee(blankEmployee);
+    setSavingEmployee(true);
+    try {
+      const saved = await apiJson("/api/employees", { method: "POST", body: JSON.stringify(nextEmployee) });
+      await commit((current) => ({
+        ...current,
+        employees: saved.employees || [saved.employee, ...(current.employees || [])],
+        logins: [saved.login, ...(current.logins || []).filter((login) => login.email?.toLowerCase() !== saved.login.email)]
+      }), { localOnly: true });
+      toast("Employee added to directory.");
+      showTemporaryPassword(saved.login?.email, saved.temporaryPassword);
+      setEmployee(blankEmployee);
+    } catch (error) {
+      toast(error.message || "Employee could not be added. Please try again.", "error");
+    } finally {
+      setSavingEmployee(false);
+    }
   };
 
   return (
@@ -3492,38 +3635,6 @@ function AddEmployeePanel({ commit }) {
   );
 }
 
-function LedgerEntryPanel({ commit, className = "" }) {
-  const [entry, setEntry] = useState({ type: "Credit", amount: "", account: "", category: "", note: "", date: "" });
-
-  const addLedger = (event) => {
-    event.preventDefault();
-    if (!entry.amount || !entry.account.trim()) {
-      toast("Enter amount and account before saving ledger.", "error");
-      return;
-    }
-    commit((current) => ({
-      ...current,
-      ledger: [{ id: uid("TXN"), ...entry, amount: Number(entry.amount), createdBy: "HR" }, ...current.ledger]
-    }));
-    toast("Ledger entry saved.");
-    setEntry({ type: "Credit", amount: "", account: "", category: "", note: "", date: "" });
-  };
-
-  return (
-    <Panel title="Credit / Debit Entry" className={className}>
-      <form className="form-grid" onSubmit={addLedger}>
-        <select value={entry.type} onChange={(event) => setEntry({ ...entry, type: event.target.value })}><option>Credit</option><option>Debit</option></select>
-        <input type="number" placeholder="Amount" value={entry.amount} onChange={(event) => setEntry({ ...entry, amount: event.target.value })} />
-        <input placeholder="Account" value={entry.account} onChange={(event) => setEntry({ ...entry, account: event.target.value })} />
-        <input placeholder="Category" value={entry.category} onChange={(event) => setEntry({ ...entry, category: event.target.value })} />
-        <input type="date" value={dateInputValue(entry.date)} onChange={(event) => setEntry({ ...entry, date: event.target.value })} />
-        <input placeholder="Note" value={entry.note} onChange={(event) => setEntry({ ...entry, note: event.target.value })} />
-        <button className="primary-button">Save to Ledger</button>
-      </form>
-    </Panel>
-  );
-}
-
 function initialFinanceEntry() {
   return {
     employeeId: "company",
@@ -3561,22 +3672,24 @@ function AdminExpenseFormPanel({ store, commit, createdBy = "Admin", title = "Ad
       return;
     }
     if (file.size > 2 * 1024 * 1024) {
-      setReceiptError("Receipt must be 2 MB or smaller for web storage.");
+      setReceiptError("Receipt must be 2 MB or smaller.");
       toast("Receipt must be 2 MB or smaller.", "error");
       event.target.value = "";
       return;
     }
     try {
-      setReceipt({ name: file.name, type: file.type, size: file.size, dataUrl: await fileToDataUrl(file) });
+      setReceipt(await readReceiptFile(file));
       toast("Receipt uploaded.");
-    } catch {
-      setReceiptError("Could not read this receipt. Please try another file.");
-      toast("Could not read this receipt.", "error");
+    } catch (error) {
+      setReceiptError(error.message || "Could not upload this receipt. Please try another file.");
+      toast(error.message || "Could not upload this receipt.", "error");
+      event.target.value = "";
     }
   };
 
-  const addExpense = (event) => {
+  const addExpense = async (event) => {
     event.preventDefault();
+    const form = event.currentTarget;
     const calculatedItemAmount = Number(expense.itemAmount || 0) || (Number(expense.billedQuantity || 0) * Number(expense.itemRate || 0));
     const ledgerAmount = Number(expense.ledgerAmount || 0) || calculatedItemAmount;
     if (!expense.ledgerName.trim() || !ledgerAmount) {
@@ -3610,16 +3723,17 @@ function AdminExpenseFormPanel({ store, commit, createdBy = "Admin", title = "Ad
         narration: expense.narration.trim()
     };
     const ledgerRecord = ledgerEntryFromExpense(expenseRecord, createdBy);
-    commit((current) => ({
+    const saved = await commit((current) => ({
       ...current,
-      expenses: [expenseRecord, ...current.expenses],
+      expenses: [expenseRecord, ...(current.expenses || [])],
       ledger: [ledgerRecord, ...(current.ledger || [])]
     }));
+    if (!saved) return;
     toast("Debit expense added to finance and ledger.");
     setExpense(initialFinanceEntry());
     setReceipt(null);
     setReceiptError("");
-    event.currentTarget.reset();
+    form.reset();
   };
 
   return (
@@ -3738,12 +3852,22 @@ function LeaveFormPanel({ currentEmployee, onApply }) {
 
   const applyLeave = async (event) => {
     event.preventDefault();
+    const from = dateInputValue(leave.from);
+    const to = dateInputValue(leave.to) || from;
+    if (!from) {
+      toast("Choose the leave start date.", "error");
+      return;
+    }
+    if (to < from) {
+      toast("The leave end date cannot be before the start date.", "error");
+      return;
+    }
     if (!leave.reason.trim()) {
       toast("Enter a leave reason before applying.", "error");
       return;
     }
     setIsSubmitting(true);
-    const saved = await onApply({ id: uid("LV"), employeeId: currentEmployee.id, employeeName: currentEmployee.name, ...leave, status: "Pending", appliedAt: today() });
+    const saved = await onApply({ id: uid("LV"), employeeId: currentEmployee.id, employeeName: currentEmployee.name, ...leave, from, to, status: "Pending", appliedAt: today() });
     setIsSubmitting(false);
     if (!saved) return;
     toast("Leave application submitted.");
@@ -3755,8 +3879,8 @@ function LeaveFormPanel({ currentEmployee, onApply }) {
       <form className="form-grid" onSubmit={applyLeave}>
         <select value={leave.type} onChange={(event) => setLeave({ ...leave, type: event.target.value })}><option>Casual Leave</option><option>Sick Leave</option><option>Earned Leave</option></select>
         <select value={leave.duration} onChange={(event) => setLeave({ ...leave, duration: event.target.value })}><option>Full Day Leave</option><option>Half Day Leave</option></select>
-        <input type="date" value={dateInputValue(leave.from)} onChange={(event) => setLeave({ ...leave, from: event.target.value })} />
-        <input type="date" value={dateInputValue(leave.to)} onChange={(event) => setLeave({ ...leave, to: event.target.value })} />
+        <input type="date" aria-label="Leave from" required value={dateInputValue(leave.from)} onChange={(event) => setLeave({ ...leave, from: event.target.value })} />
+        <input type="date" aria-label="Leave to" min={dateInputValue(leave.from) || undefined} value={dateInputValue(leave.to)} onChange={(event) => setLeave({ ...leave, to: event.target.value })} />
         <input placeholder="Reason" value={leave.reason} onChange={(event) => setLeave({ ...leave, reason: event.target.value })} />
         <button className="primary-button" disabled={isSubmitting}>{isSubmitting ? "Applying…" : "Apply Leave"}</button>
       </form>
@@ -3781,36 +3905,48 @@ function ExpenseFormPanel({ commit, currentEmployee }) {
       return;
     }
     if (file.size > 2 * 1024 * 1024) {
-      setReceiptError("Receipt must be 2 MB or smaller for web storage.");
+      setReceiptError("Receipt must be 2 MB or smaller.");
       toast("Receipt must be 2 MB or smaller.", "error");
       event.target.value = "";
       return;
     }
     try {
-      setReceipt({ name: file.name, type: file.type, size: file.size, dataUrl: await fileToDataUrl(file) });
+      setReceipt(await readReceiptFile(file));
       toast("Receipt uploaded.");
-    } catch {
-      setReceiptError("Could not read this receipt. Please try another file.");
-      toast("Could not read this receipt.", "error");
+    } catch (error) {
+      setReceiptError(error.message || "Could not upload this receipt. Please try another file.");
+      toast(error.message || "Could not upload this receipt.", "error");
+      event.target.value = "";
     }
   };
 
-  const submitExpense = (event) => {
+  const [submittingExpense, setSubmittingExpense] = useState(false);
+  const submitExpense = async (event) => {
     event.preventDefault();
+    const form = event.currentTarget;
+    if (submittingExpense) return;
     if (!expense.amount || !receipt) {
       if (!receipt) setReceiptError("Add the receipt before submitting the expense.");
       toast(!expense.amount ? "Enter expense amount before submitting." : "Add the receipt before submitting.", "error");
       return;
     }
-    commit((current) => ({
-      ...current,
-      expenses: [{ id: uid("EXP"), employeeId: currentEmployee.id, employeeName: currentEmployee.name, ...expense, amount: Number(expense.amount), receipt, status: "Pending", submittedAt: today() }, ...current.expenses]
-    }));
-    toast("Expense submitted for approval.");
-    setExpense({ category: "Uber", amount: "", date: "", notes: "" });
-    setReceipt(null);
-    setReceiptError("");
-    event.currentTarget.reset();
+    setSubmittingExpense(true);
+    try {
+      const savedExpense = await apiJson("/api/expenses", {
+        method: "POST",
+        body: JSON.stringify({ ...expense, amount: Number(expense.amount), receipt })
+      });
+      await commit((current) => ({ ...current, expenses: [savedExpense, ...(current.expenses || [])] }), { localOnly: true });
+      toast("Expense submitted for approval.");
+      setExpense({ category: "Uber", amount: "", date: "", notes: "" });
+      setReceipt(null);
+      setReceiptError("");
+      form.reset();
+    } catch (error) {
+      toast(error.message || "Expense was not submitted. Please try again.", "error");
+    } finally {
+      setSubmittingExpense(false);
+    }
   };
 
   return (
@@ -3933,7 +4069,7 @@ function EmployeeTable({ employees, commit, onSaveEmployee, onDeleteEmployee, ca
               <span>{employee.college || "--"}</span>
               <span>{employee.address || "--"}</span>
               <span>{employee.status}</span>
-              <span><EmployeeDocumentLinks document={employee.aadhaarDocument} /></span>
+              <span><EmployeeDocumentLinks document={employee.aadhaarDocument} employeeId={employee.id} /></span>
               <span className="employee-action-buttons">
                 <button className="icon-action" type="button" aria-label={`Edit ${employee.name}`} title="Edit employee" onClick={() => setEditingEmployee(employee)}>
                   <svg viewBox="0 0 24 24" aria-hidden="true">
@@ -4150,20 +4286,41 @@ function ExpenseTable({ expenses, title = "Expense Records", className = "" }) {
               <span>{expense.date || expense.submittedAt || "--"}</span>
               <span>{money(expense.amount)}</span>
               <span>{expense.notes || "--"}</span>
-              <span>{expense.receipt ? <button type="button" className="table-action" onClick={() => setReceiptPreview(expense.receipt)}>View Receipt</button> : "--"}</span>
+              <span>{expense.receipt ? <button type="button" className="table-action" onClick={() => setReceiptPreview({ receipt: expense.receipt, ownerId: expense.id })}>View Receipt</button> : "--"}</span>
               <span><Status status={expense.status} /></span>
             </div>
           ))}
         </div>
       ) : <p className="empty-note">No records match the selected date filters.</p>}
       {receiptPreview && (
-        <ReceiptPreviewModal receipt={receiptPreview} onClose={() => setReceiptPreview(null)} />
+        <ReceiptPreviewModal receipt={receiptPreview.receipt} ownerId={receiptPreview.ownerId} onClose={() => setReceiptPreview(null)} />
       )}
     </Panel>
   );
 }
 
-function ReceiptPreviewModal({ receipt, onClose }) {
+// Loads a file that the server keeps out of the portal lists ({ stored: true }).
+function useAttachmentFile(file, kind, ownerId) {
+  const [loaded, setLoaded] = useState(file?.dataUrl || file?.url ? file : null);
+  const [error, setError] = useState("");
+  useEffect(() => {
+    if (file?.dataUrl || file?.url) {
+      setLoaded(file);
+      return undefined;
+    }
+    if (!file?.stored || !ownerId) return undefined;
+    let cancelled = false;
+    apiJson(`/api/attachments/${kind}/${encodeURIComponent(ownerId)}`)
+      .then((payload) => { if (!cancelled) setLoaded({ ...file, ...payload }); })
+      .catch((loadError) => { if (!cancelled) setError(loadError.message || "The file could not be loaded."); });
+    return () => { cancelled = true; };
+  }, [file, kind, ownerId]);
+  return { file: loaded, error, source: loaded?.dataUrl || loaded?.url || "" };
+}
+
+function ReceiptPreviewModal({ receipt: receiptRecord, ownerId, onClose }) {
+  const { file: loadedReceipt, error: loadError, source } = useAttachmentFile(receiptRecord, "expense", ownerId);
+  const receipt = loadedReceipt || receiptRecord;
   const isPdf = receipt.type === "application/pdf" || receipt.name?.toLowerCase().endsWith(".pdf");
 
   return (
@@ -4182,16 +4339,16 @@ function ReceiptPreviewModal({ receipt, onClose }) {
           </button>
         </header>
         <div className="receipt-preview-frame">
-          {!receipt.dataUrl ? (
-            <p className="empty-note">Receipt data is unavailable for this record.</p>
+          {!source ? (
+            <p className="empty-note">{loadError || (receiptRecord?.stored ? "Loading receipt..." : "Receipt data is unavailable for this record.")}</p>
           ) : isPdf ? (
-            <iframe title={receipt.name || "Receipt PDF"} src={receipt.dataUrl} />
+            <iframe title={receipt.name || "Receipt PDF"} src={source} />
           ) : (
-            <img src={receipt.dataUrl} alt={receipt.name || "Receipt"} />
+            <img src={source} alt={receipt.name || "Receipt"} />
           )}
         </div>
-        {receipt.dataUrl && (
-          <a className="secondary-button receipt-download-link" href={receipt.dataUrl} download={receipt.name || "receipt"}>
+        {source && (
+          <a className="secondary-button receipt-download-link" href={source} download={receipt.name || "receipt"} target="_blank" rel="noreferrer">
             Download Receipt
           </a>
         )}
@@ -4467,7 +4624,8 @@ function leaveDaysInAttendanceMonth(leave, month) {
     if (monthDates.has(dateInputValue(cursor))) days += 1;
     cursor.setDate(cursor.getDate() + 1);
   }
-  return String(leave.duration || "").toLowerCase().includes("half") ? Math.min(days, 1) * 0.5 : days;
+  // A half-day leave counts half a day for every date it covers.
+  return String(leave.duration || "").toLowerCase().includes("half") ? days * 0.5 : days;
 }
 
 function buildMonthlyAttendancePayrollRows(employees = [], attendance = [], leaves = [], month) {
@@ -4515,12 +4673,14 @@ function MonthlyAttendancePayrollReport({ employees, attendance, leaves }) {
     const pageHeight = pdf.internal.pageSize.getHeight();
     let y = 16;
     const drawHeader = () => {
-      pdf.setFillColor(20, 44, 83);
+      pdf.setFillColor(11, 11, 12);
       pdf.rect(0, 0, pageWidth, 10, "F");
+      pdf.setFillColor(212, 166, 42);
+      pdf.rect(0, 10, pageWidth, 0.8, "F");
       pdf.setTextColor(24, 33, 47);
       pdf.setFont("helvetica", "bold");
       pdf.setFontSize(16);
-      pdf.text("Inspite Technologies", 14, y);
+      pdf.text(COMPANY_DISPLAY_NAME, 14, y);
       pdf.setFontSize(12);
       pdf.text("Monthly Attendance & Leave Report", 14, y + 7);
       pdf.setFont("helvetica", "normal");
@@ -4648,101 +4808,6 @@ function cashbookBalance(rows) {
   return rows.reduce((sum, row) => sum + Number(row.in || 0) - Number(row.out || 0), 0);
 }
 
-function CashbookPanel({ store, commit, createdBy }) {
-  const [selectedDate, setSelectedDate] = useState(today());
-  const [paymentMode, setPaymentMode] = useState("All");
-  const [entryMode, setEntryMode] = useState(null);
-  const rows = buildCashbookRows(store);
-  const visibleRows = rows.filter((row) => (
-    isSameRecordDate(row.date, selectedDate)
-    && (paymentMode === "All" || String(row.paymentMode).toLowerCase() === paymentMode.toLowerCase())
-  ));
-  const todaysRows = rows.filter((row) => isSameRecordDate(row.date, selectedDate));
-  const totalBalance = cashbookBalance(rows);
-  const todaysBalance = cashbookBalance(todaysRows);
-
-  const saveCashbookEntry = ({ amount, description, mode, date, receipt }) => {
-    const normalizedAmount = Number(amount || 0);
-    if (!normalizedAmount) {
-      toast("Enter amount before saving cashbook entry.", "error");
-      return false;
-    }
-    const payment = String(mode || "Cash").trim();
-    const type = entryMode === "out" ? "Debit" : "Credit";
-    const now = new Date();
-    commit((current) => ({
-      ...current,
-      ledger: [{
-        id: uid("CASH"),
-        cashbook: true,
-        source: "Cashbook",
-        type,
-        date: date || today(),
-        time: now.toLocaleTimeString("en-IN", { hour: "2-digit", minute: "2-digit" }),
-        account: "Cashbook",
-        category: payment,
-        amount: normalizedAmount,
-        note: description.trim(),
-        createdBy,
-        paymentMode: payment,
-        changeMode: payment,
-        narration: description.trim(),
-        receipt
-      }, ...(current.ledger || [])]
-    }));
-    toast(`${entryMode === "out" ? "Out" : "In"} entry saved.`);
-    setEntryMode(null);
-    return true;
-  };
-
-  return (
-    <DashboardGrid>
-      <Panel title="Cashbook" className="full-row-panel cashbook-panel">
-        <div className="finance-summary">
-          <Metric label="Total Balance" value={money(totalBalance)} />
-          <Metric label="Todays Balance" value={money(todaysBalance)} />
-          <Metric label="Entries" value={visibleRows.length} />
-        </div>
-        <div className="cashbook-toolbar">
-          <label>Date<input type="date" value={selectedDate} onChange={(event) => setSelectedDate(event.target.value)} /></label>
-          <label>Payment Mode<select value={paymentMode} onChange={(event) => setPaymentMode(event.target.value)}>
-            <option>All</option>
-            <option>Cash</option>
-            <option>Online</option>
-          </select></label>
-        </div>
-        <div className="cashbook-day-header">
-          <div>
-            <strong>{formatCashbookDate(selectedDate)} {selectedDate === today() ? "(TODAY)" : ""}</strong>
-            <span>{visibleRows.length} Entries</span>
-          </div>
-          <div className="cashbook-day-totals">
-            <span>OUT {money(visibleRows.reduce((sum, row) => sum + Number(row.out || 0), 0))}</span>
-            <span>IN {money(visibleRows.reduce((sum, row) => sum + Number(row.in || 0), 0))}</span>
-          </div>
-        </div>
-        {visibleRows.length ? (
-          <DataTable rows={visibleRows} columns={cashbookColumns} className="cashbook-records" />
-        ) : (
-          <p className="empty-note">No cashbook entries for this date.</p>
-        )}
-        <div className="cashbook-actions">
-          <button type="button" className="cashbook-out-button" onClick={() => setEntryMode("out")}>OUT</button>
-          <button type="button" className="cashbook-in-button" onClick={() => setEntryMode("in")}>IN</button>
-        </div>
-      </Panel>
-      {entryMode ? (
-        <CashbookEntryModal
-          entryMode={entryMode}
-          selectedDate={selectedDate}
-          onClose={() => setEntryMode(null)}
-          onSave={saveCashbookEntry}
-        />
-      ) : null}
-    </DashboardGrid>
-  );
-}
-
 function CashbookEntryModal({ entryMode, selectedDate, onClose, onSave }) {
   const [form, setForm] = useState({ amount: "", description: "", mode: "Cash", date: selectedDate || today() });
   const [receipt, setReceipt] = useState(null);
@@ -4847,7 +4912,7 @@ function FinancePanel({ store, commit, canManage = false, canExport = false, cla
 
   const downloadPeriodReport = (period) => {
     const periodFinanceRows = financeRows.filter((row) => isWithinPeriod(row.date, period));
-    downloadFinanceRegisterExcel(`inspite-${period}-finance-register.xls`, periodFinanceRows);
+    downloadFinanceRegisterExcel(`prontotech-${period}-finance-register.xls`, periodFinanceRows);
   };
 
   const downloadRangeReport = () => {
@@ -4856,25 +4921,25 @@ function FinancePanel({ store, commit, canManage = false, canExport = false, cla
       return;
     }
     const rangeLabel = `${fromDate || "start"}-to-${toDate || "today"}`;
-    downloadFinanceRegisterExcel(`inspite-finance-register-${rangeLabel}.xls`, filteredFinanceRows);
+    downloadFinanceRegisterExcel(`prontotech-finance-register-${rangeLabel}.xls`, filteredFinanceRows);
   };
 
-  const deleteFinanceRecord = (row) => {
+  const deleteFinanceRecord = async (row) => {
     const confirmed = window.confirm(`Delete finance record for ${row.ledgerName || row.itemName || row.date || "this entry"}?`);
     if (!confirmed) return;
-    commit((current) => ({
+    const saved = await commit((current) => ({
       ...current,
       ledger: (current.ledger || []).filter((item) => item.id !== row.id),
       expenses: (current.expenses || []).filter((expense) => (
         row.sourceExpenseId ? expense.id !== row.sourceExpenseId : row.source === "Expense" ? expense.id !== row.id : true
       ))
     }));
-    toast("Finance record deleted.");
+    if (saved) toast("Finance record deleted.");
   };
 
-  const saveFinanceRecord = (updatedRow) => {
+  const saveFinanceRecord = async (updatedRow) => {
     const amount = Number(updatedRow.ledgerAmount || updatedRow.itemAmount || 0);
-    commit((current) => ({
+    const saved = await commit((current) => ({
       ...current,
       ledger: (current.ledger || []).map((item) => (
         item.id === updatedRow.id ? {
@@ -4918,6 +4983,7 @@ function FinancePanel({ store, commit, canManage = false, canExport = false, cla
         } : expense
       ))
     }));
+    if (!saved) return;
     setEditingFinance(null);
     toast("Finance record updated.");
   };
@@ -5080,7 +5146,7 @@ function ApprovalPanel({ title, items, kind, commit, onLeaveStatusChange, classN
       await onLeaveStatusChange(id, status);
       return;
     }
-    commit((current) => {
+    const saved = await commit((current) => {
       const targetItem = current[kind].find((item) => item.id === id);
       const nextItems = current[kind].map((item) => item.id === id ? { ...item, status } : item);
       if (kind !== "expenses" || status !== "Approved" || !targetItem) {
@@ -5099,17 +5165,17 @@ function ApprovalPanel({ title, items, kind, commit, onLeaveStatusChange, classN
         ledger: [ledgerEntryFromExpense(approvedExpense, "Approval"), ...(current.ledger || [])]
       };
     });
-    toast(`${kind === "leaves" ? "Leave" : "Expense"} ${status.toLowerCase()}.`);
+    if (saved) toast(`${kind === "leaves" ? "Leave" : "Expense"} ${status.toLowerCase()}.`);
   };
 
-  const removeExpense = (id) => {
+  const removeExpense = async (id) => {
     if (!window.confirm("Delete this expense? This cannot be undone.")) return;
-    commit((current) => ({
+    const saved = await commit((current) => ({
       ...current,
       expenses: (current.expenses || []).filter((item) => item.id !== id),
       ledger: (current.ledger || []).filter((item) => item.sourceExpenseId !== id)
     }));
-    toast("Expense deleted.");
+    if (saved) toast("Expense deleted.");
   };
 
   return (

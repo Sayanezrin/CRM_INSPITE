@@ -15,13 +15,26 @@ const serverRoot = path.resolve(__dirname, "..");
 const appDataDir = path.join(serverRoot, "App_Data");
 const portalFilePath = path.join(appDataDir, "portal-store.json");
 
+const isProductionRuntime = Boolean(process.env.VERCEL) || process.env.NODE_ENV === "production";
 const roles = {
-  admin: { title: "Admin", email: "sayanezrin@gmail.com", password: "admin123" },
-  hr: { title: "HR / Accountant", email: "hr@inspite.local" },
-  employee: { title: "Employee", email: "employee@inspite.local" }
+  admin: { title: "Admin" },
+  hr: { title: "HR / Accountant" },
+  employee: { title: "Employee" }
 };
-const sessionDurationSeconds = 30 * 24 * 60 * 60;
+// There are no built-in passwords. The very first Admin account comes only from
+// the server settings (ADMIN_EMAIL + ADMIN_INITIAL_PASSWORD), works only until
+// that Admin sets a real password, and must be changed on first sign-in.
+const bootstrapAdmin = {
+  email: String(process.env.ADMIN_EMAIL || "").trim().toLowerCase(),
+  name: String(process.env.ADMIN_NAME || "Admin").trim() || "Admin",
+  password: String(process.env.ADMIN_INITIAL_PASSWORD || "")
+};
+// Sessions end after this long without using the app; every request made
+// while signed in pushes the end out again (see the auth middleware).
+const sessionIdleSeconds = 7 * 24 * 60 * 60;
+const sessionRenewAfterSeconds = 12 * 60 * 60;
 const cloudinaryFolder = "inspite/cashbook-bills";
+const cloudinaryReceiptFolder = "prontotech/expense-receipts";
 
 function getCloudinaryConfig() {
   const cloudName = String(process.env.CLOUDINARY_CLOUD_NAME || "").trim();
@@ -54,48 +67,19 @@ const cashbookRecoveryEntries = [
   { id: "RECOVERY-20260624-ADVANCE-NCLIPS", type: "In", amount: 3771071, description: "Advance for Nclips AI and Retail AI Genuis", paymentMode: "Online", date: "2026-06-24" }
 ];
 
-const employee = {
-  id: 1,
-  name: "SAYA NEZRIN",
-  employeeCode: "1",
-  status: "Yet to check-in",
-  shift: "General",
-  shiftHours: "9:00 AM-6:00 PM",
-  weekRange: "21-Jun-2026 - 27-Jun-2026"
-};
-
-const modules = [
-  { id: "home", label: "Home", icon: "home", group: "main" },
-  { id: "onboarding", label: "Onboarding", icon: "handshake", group: "main" },
-  { id: "leave", label: "Leave Tracker", icon: "umbrella", group: "main" },
-  { id: "attendance", label: "Attendance", icon: "calendarCheck", group: "main" },
-  { id: "time", label: "Time Tracker", icon: "stopwatch", group: "main" },
-  { id: "performance", label: "Performance", icon: "trophy", group: "main" },
-  { id: "files", label: "Files", icon: "folder", group: "main" },
-  { id: "hrletters", label: "HR Letters", icon: "star", group: "more" },
-  { id: "engagement", label: "Employee E...", icon: "spark", group: "more" },
-  { id: "travel", label: "Travel", icon: "star", group: "more" },
-  { id: "tasks", label: "Tasks", icon: "briefcase", group: "more" },
-  { id: "compensation", label: "Compensation", icon: "briefcase", group: "more" },
-  { id: "general", label: "General", icon: "building", group: "more" },
-  { id: "okr", label: "OKR", icon: "target", group: "more" },
-  { id: "operations", label: "Operations", icon: "settings", group: "footer" },
-  { id: "reports", label: "Reports", icon: "chart", group: "footer" }
-];
-
-const lists = {
-  onboarding: ["First name", "Last name", "Email ID", "Official Email", "Onboarding Status", "Department", "Source of Hire", "PAN card number", "UAN number"],
-  hrletters: ["EmployeeID", "Date of request", "Is there any chan...", "Reason for request", "Enter the Reason for request (If others is cho...", "New Present Address"],
-  travel: ["Employee ID", "Travel ID", "Employee Dep...", "Place of visit", "Expected date of departure", "Expected date of arrival", "Purpose of visit", "Expected duration in days"],
-  general: ["Employee ID", "Interviewer", "Separation date", "Reason for leaving", "Working for this organization again", "Think the organization do to improve staff w...", "What did you"]
-};
-
-const tokenSecret = process.env.APP_AUTH_SECRET || "local-development-token-secret-change-before-production";
+const defaultDevelopmentSecret = "local-development-token-secret-change-before-production";
+// Password hashes created before scrypt hashing were HMACs keyed with this
+// value, so it is still used to verify (and then upgrade) those legacy hashes.
+// If APP_AUTH_SECRET was never set, old hashes used the default value, so both
+// are accepted for legacy hashes (which are upgraded on the next sign-in).
+const legacyPasswordSecrets = [...new Set([process.env.APP_AUTH_SECRET, defaultDevelopmentSecret].filter(Boolean))];
+const tokenSecret = process.env.APP_AUTH_SECRET || (isProductionRuntime ? "" : defaultDevelopmentSecret);
+if (!tokenSecret) console.error("APP_AUTH_SECRET is not set. Sign-in is disabled until it is configured.");
 const googleClientId = process.env.GOOGLE_CLIENT_ID || process.env.VITE_GOOGLE_CLIENT_ID || "";
 const googleClient = new OAuth2Client(googleClientId || undefined);
 const vapidPublicKey = String(process.env.WEB_PUSH_VAPID_PUBLIC_KEY || "").trim();
 const vapidPrivateKey = String(process.env.WEB_PUSH_VAPID_PRIVATE_KEY || "").trim();
-const vapidSubject = String(process.env.WEB_PUSH_VAPID_SUBJECT || "mailto:admin@inspite.local").trim();
+const vapidSubject = String(process.env.WEB_PUSH_VAPID_SUBJECT || "mailto:admin@prontotech.local").trim();
 const leaveAlertRecipientEmails = String(process.env.WEB_PUSH_ALERT_RECIPIENTS || "")
   .split(",")
   .map((email) => email.trim().toLowerCase())
@@ -119,12 +103,75 @@ function initialPasswordForUser(user) {
 }
 
 function hashPassword(password) {
-  return crypto.createHmac("sha256", tokenSecret).update(String(password || "")).digest("hex");
+  const salt = crypto.randomBytes(16).toString("hex");
+  const hash = crypto.scryptSync(String(password || ""), salt, 64).toString("hex");
+  return `scrypt$${salt}$${hash}`;
+}
+
+function safeEqualText(first, second) {
+  const firstBuffer = Buffer.from(String(first || ""));
+  const secondBuffer = Buffer.from(String(second || ""));
+  return firstBuffer.length === secondBuffer.length && crypto.timingSafeEqual(firstBuffer, secondBuffer);
+}
+
+function isLegacyPasswordHash(passwordHash) {
+  return Boolean(passwordHash) && !String(passwordHash).startsWith("scrypt$");
+}
+
+function verifyPasswordHash(password, passwordHash) {
+  const stored = String(passwordHash || "");
+  if (stored.startsWith("scrypt$")) {
+    const [, salt, hash] = stored.split("$");
+    if (!salt || !hash) return false;
+    const candidate = crypto.scryptSync(String(password || ""), salt, 64).toString("hex");
+    return safeEqualText(candidate, hash);
+  }
+  return legacyPasswordSecrets.some((secret) => (
+    safeEqualText(crypto.createHmac("sha256", secret).update(String(password || "")).digest("hex"), stored)
+  ));
 }
 
 function verifyUserPassword(password, user) {
-  if (user?.passwordHash) return hashPassword(password) === user.passwordHash;
-  return String(password || "") === initialPasswordForUser(user);
+  if (user?.passwordHash) return verifyPasswordHash(password, user.passwordHash);
+  // Accounts created before temporary passwords existed have no stored
+  // password yet and still open with FirstName@123 (and must change it).
+  // Built-in (settings-only) accounts never accept it.
+  if (!user?.stored) return false;
+  return safeEqualText(String(password || ""), initialPasswordForUser(user));
+}
+
+function isBootstrapAdminPassword(email, password, registered) {
+  return Boolean(bootstrapAdmin.email && bootstrapAdmin.password)
+    && email === bootstrapAdmin.email
+    && registered?.role === "admin"
+    && !registered.passwordHash
+    && safeEqualText(String(password || ""), bootstrapAdmin.password);
+}
+
+// A one-time password Admin passes on privately; the person must replace it
+// on first sign-in. No look-alike characters (0/O, 1/l/I).
+function generateTemporaryPassword() {
+  const letters = "ABCDEFGHJKMNPQRSTUVWXYZabcdefghjkmnpqrstuvwxyz";
+  const digits = "23456789";
+  const alphabet = letters + digits;
+  const pick = (set) => set[crypto.randomInt(set.length)];
+  const chars = Array.from({ length: 10 }, () => pick(alphabet));
+  chars[crypto.randomInt(chars.length)] = pick(digits);
+  let letterIndex = crypto.randomInt(chars.length);
+  while (digits.includes(chars[letterIndex]) && chars.filter((c) => digits.includes(c)).length === 1) letterIndex = crypto.randomInt(chars.length);
+  if (!chars.some((c) => letters.includes(c))) chars[letterIndex] = pick(letters);
+  return `${chars.slice(0, 5).join("")}-${chars.slice(5).join("")}`;
+}
+
+function temporaryPasswordFields() {
+  const temporaryPassword = generateTemporaryPassword();
+  return { temporaryPassword, fields: { passwordHash: hashPassword(temporaryPassword), mustChangePassword: true } };
+}
+
+function authConfigError() {
+  const error = new Error("Sign-in is not configured on the server (APP_AUTH_SECRET is missing).");
+  error.status = 500;
+  return error;
 }
 
 function base64UrlEncode(value) {
@@ -136,11 +183,18 @@ function base64UrlDecode(value) {
 }
 
 function createToken(user) {
+  if (!tokenSecret) throw authConfigError();
+  const issuedAtMs = Date.now();
+  const issuedAt = Math.floor(issuedAtMs / 1000);
   const session = {
     email: user.email,
     name: user.name,
     role: user.role,
-    expiresAt: Math.floor(Date.now() / 1000) + sessionDurationSeconds
+    provider: user.provider,
+    mustChangePassword: user.mustChangePassword === true,
+    issuedAt,
+    issuedAtMs,
+    expiresAt: issuedAt + sessionIdleSeconds
   };
   const payload = base64UrlEncode(JSON.stringify(session));
   const signature = crypto.createHmac("sha256", tokenSecret).update(payload).digest("base64url");
@@ -148,7 +202,7 @@ function createToken(user) {
 }
 
 function validateBearerToken(header) {
-  if (!header || !header.toLowerCase().startsWith("bearer ")) return null;
+  if (!tokenSecret || !header || !header.toLowerCase().startsWith("bearer ")) return null;
   const token = header.slice("Bearer ".length).trim();
   const [payload, signature] = token.split(".");
   if (!payload || !signature) return null;
@@ -160,7 +214,9 @@ function validateBearerToken(header) {
 
   try {
     const session = JSON.parse(base64UrlDecode(payload));
-    if (!session?.expiresAt || session.expiresAt <= Math.floor(Date.now() / 1000)) return null;
+    const now = Math.floor(Date.now() / 1000);
+    // Older tokens were issued for 30 days; all of them now end after the idle limit.
+    if (!session?.expiresAt || session.expiresAt <= now || !session.issuedAt || session.issuedAt + sessionIdleSeconds <= now) return null;
     return session;
   } catch {
     return null;
@@ -171,10 +227,13 @@ function isAllowed(session, pathValue, method) {
   if (session.role === "admin") return true;
   if (pathValue === "/api/notifications/vapid-public-key" && method === "GET") return true;
   if (pathValue === "/api/notifications/subscriptions" && method === "POST") return true;
-  if (session.role === "hr") return !pathValue.startsWith("/api/candidates") || method !== "DELETE";
+  if (session.role === "hr") return true;
   if (session.role === "employee") {
-    return (pathValue === "/api/portal" && (method === "GET" || method === "PUT"))
+    return (pathValue === "/api/portal" && method === "GET")
       || (pathValue === "/api/payslips" && method === "GET")
+      || (pathValue === "/api/expenses" && method === "POST")
+      || (pathValue.startsWith("/api/attachments/") && method === "GET")
+      || (pathValue === "/api/uploads/receipt-signature" && method === "POST")
       || (pathValue === "/api/portal/me" && method === "GET")
       || (pathValue === "/api/portal/attendance-record" && method === "POST")
       || pathValue.startsWith("/api/attendance")
@@ -202,12 +261,9 @@ async function writePortalFile(payload) {
 async function getPortalState() {
   const models = await getModelsOrNull();
   if (models) {
-    let normalizedPortal = normalizePortalState(null);
-    try {
-      normalizedPortal = await getPortalDocumentState(models);
-    } catch (error) {
-      console.error("MongoDB portalState read failed; using empty portal fallback:", error.message);
-    }
+    // Never fall back to an empty portal: an empty state that is later
+    // written back would erase every employee, login and finance record.
+    let normalizedPortal = await getPortalDocumentState(models);
     let attendance = normalizedPortal.attendance || [];
     let tasks = normalizedPortal.tasks || [];
     let cashbook = normalizedPortal.cashbook || [];
@@ -260,8 +316,8 @@ async function getPortalState() {
         );
       }));
       cashbook = mergeCashbookRecords(cashbook, missingEntries);
-      normalizedPortal = { ...normalizedPortal, cashbook, cashbookCollectionEnabled: true, cashbookRecoveryApplied: true };
-      await writePortalDocument(models, normalizedPortal);
+      normalizedPortal = { ...normalizedPortal, cashbookCollectionEnabled: true, cashbookRecoveryApplied: true };
+      await updatePortalDocument(models, (portal) => ({ ...portal, cashbookCollectionEnabled: true, cashbookRecoveryApplied: true }), { recovered: false });
     }
     try {
       const leaveDocuments = models.Leave
@@ -297,15 +353,22 @@ async function getRecoveredPortalState() {
     models.Bill ? retryMongoOperation(() => models.Bill.find({}).sort({ invoiceDate: -1, updatedAt: -1, _id: -1 }).lean()) : [],
     models.Payslip ? retryMongoOperation(() => models.Payslip.find({}).sort({ month: -1, updatedAt: -1, _id: -1 }).lean()) : []
   ]);
+  // Accounts are authoritative for role/status, but a login that is already in
+  // the portal keeps its own id (and employee link): replacing it with a
+  // generated "LOGIN-email" id broke edits made from an already-open page.
+  const existingLogins = new Map((portal.logins || []).map((login) => [String(login.email || "").trim().toLowerCase(), login]));
   const logins = mergePortalRecords(
     portal.logins || [],
-    users.map((user) => ({
-      id: `LOGIN-${user.email}`,
-      name: user.name || user.email,
-      email: user.email,
-      accessRole: normalizeRole(user.role),
-      status: user.status || "Active"
-    }))
+    users.map((user) => {
+      const existing = existingLogins.get(String(user.email || "").trim().toLowerCase());
+      return {
+        id: existing?.id || `LOGIN-${user.email}`,
+        name: existing?.name || user.name || user.email,
+        email: user.email,
+        accessRole: normalizeRole(user.role),
+        status: user.status || "Active"
+      };
+    })
   );
   const attendance = mergeAttendanceRecords(
     portal.attendance || [],
@@ -484,32 +547,149 @@ function mergeTaskRecords(currentTasks = [], incomingTasks = []) {
   ));
 }
 
-function mergePortalState(currentState, incomingState) {
-  const nextState = ensureEmployeeProfilesForLogins(incomingState);
+function conflictError(message = "Someone else changed this data at the same time. Your view was refreshed; please try again.") {
+  const error = new Error(message);
+  error.status = 409;
+  error.code = "PORTAL_CONFLICT";
+  return error;
+}
+
+// Keep the portal document small: bill files live in the Cashbook collection
+// or Cloudinary, so their embedded data URLs are never copied into it.
+function compactPortalPayload(payload) {
+  const { revision, ...rest } = payload || {};
   return {
-    ...currentState,
-    ...nextState,
-    employees: nextState.employees || [],
-    logins: nextState.logins || [],
-    ledger: nextState.ledger || [],
-    expenses: nextState.expenses || [],
-    leaves: nextState.leaves || [],
-    leaveCollectionEnabled: Boolean(currentState.leaveCollectionEnabled || nextState.leaveCollectionEnabled),
-    bills: nextState.bills || [],
-    cashbook: nextState.cashbook || [],
-    cashbookCollectionEnabled: Boolean(currentState.cashbookCollectionEnabled || nextState.cashbookCollectionEnabled),
-    tasks: nextState.tasks || [],
-    payslips: nextState.payslips || [],
-    attendance: mergeAttendanceRecords(currentState.attendance || [], nextState.attendance || [])
+    ...rest,
+    cashbook: (rest.cashbook || []).map((entry) => (
+      entry?.attachment?.dataUrl
+        ? { ...entry, attachment: { name: entry.attachment.name, type: entry.attachment.type, stored: true } }
+        : entry
+    ))
   };
 }
 
-async function writePortalDocument(models, payload) {
-  await retryMongoOperation(() => models.PortalState.updateOne(
-    { _id: "main" },
-    { $set: { dataJson: JSON.stringify(payload), savedAt: new Date() } },
-    { upsert: true }
-  ));
+// Files saved inside portal records (receipts, Aadhaar scans uploaded without
+// cloud storage) are moved to their own collection on write; the record keeps
+// a small reference ({ fileId, stored: true }) and the file is fetched on demand.
+const embeddedFileFields = [["employees", "aadhaarDocument"], ["expenses", "receipt"], ["ledger", "receipt"]];
+
+function hasEmbeddedFiles(state) {
+  return embeddedFileFields.some(([list, field]) => (state?.[list] || []).some((item) => item?.[field]?.dataUrl));
+}
+
+function referencedFileIds(state) {
+  const ids = new Set();
+  for (const [list, field] of embeddedFileFields) {
+    for (const item of state?.[list] || []) if (item?.[field]?.fileId) ids.add(String(item[field].fileId));
+  }
+  return ids;
+}
+
+async function moveEmbeddedFiles(models, state) {
+  if (!models?.PortalFile || !hasEmbeddedFiles(state)) return state;
+  const next = { ...state };
+  for (const [list, field] of embeddedFileFields) {
+    if (!(state[list] || []).some((item) => item?.[field]?.dataUrl)) continue;
+    next[list] = await Promise.all((state[list] || []).map(async (item) => {
+      const file = item?.[field];
+      if (!file?.dataUrl) return item;
+      const fileId = crypto.createHash("sha256").update(file.dataUrl).digest("hex");
+      try {
+        await retryMongoOperation(() => models.PortalFile.updateOne(
+          { fileId },
+          { $setOnInsert: { fileId, name: file.name || "", type: file.type || "", dataUrl: file.dataUrl, createdAt: new Date() } },
+          { upsert: true }
+        ));
+      } catch (error) {
+        if (error?.code !== 11000) throw error; // saved at the same moment by another request
+      }
+      const { dataUrl, ...rest } = file;
+      return { ...item, [field]: { ...rest, fileId, stored: true } };
+    }));
+  }
+  return next;
+}
+
+// Removes files no record points to any more. Files younger than an hour are
+// left alone so a save still in progress elsewhere never loses its file.
+async function deleteUnreferencedFiles(models, state) {
+  if (!models?.PortalFile) return;
+  await models.PortalFile.deleteMany({
+    fileId: { $nin: [...referencedFileIds(state)] },
+    createdAt: { $lt: new Date(Date.now() - 60 * 60 * 1000) }
+  });
+}
+
+async function readStoredFile(file) {
+  if (file?.dataUrl || file?.url) return file;
+  if (!file?.fileId) return null;
+  const models = await getModelsOrNull();
+  const stored = models?.PortalFile ? await models.PortalFile.findOne({ fileId: String(file.fileId) }).lean() : null;
+  return stored?.dataUrl ? { ...file, dataUrl: stored.dataUrl } : null;
+}
+
+async function readPortalDocument(models) {
+  const document = await retryMongoOperation(() => models.PortalState.findOne({ _id: "main" }).lean());
+  return {
+    revision: Number(document?.revision || 0),
+    state: normalizePortalState(document?.dataJson ? JSON.parse(document.dataJson) : null)
+  };
+}
+
+// Writes the portal document only if nobody else saved since `expectedRevision`
+// was read, so concurrent saves cannot silently overwrite each other.
+async function writePortalDocument(models, payload, expectedRevision) {
+  const update = {
+    $set: { dataJson: JSON.stringify(compactPortalPayload(payload)), savedAt: new Date() },
+    $inc: { revision: 1 }
+  };
+  if (expectedRevision === undefined) {
+    await retryMongoOperation(() => models.PortalState.updateOne({ _id: "main" }, update, { upsert: true }));
+    return;
+  }
+  const filter = expectedRevision
+    ? { _id: "main", revision: expectedRevision }
+    : { _id: "main", $or: [{ revision: { $exists: false } }, { revision: 0 }, { revision: null }] };
+  try {
+    const result = await retryMongoOperation(() => models.PortalState.updateOne(filter, update, { upsert: !expectedRevision }));
+    if (!result.matchedCount && !result.upsertedCount) throw conflictError();
+  } catch (error) {
+    if (error?.code === 11000) throw conflictError();
+    throw error;
+  }
+}
+
+// Read-modify-write of the shared portal document with optimistic locking.
+// The mutator receives fresh state on every attempt; returning null skips the write.
+async function updatePortalDocument(models, mutator, { recovered = true, attempts = 4 } = {}) {
+  for (let attempt = 0; attempt < attempts; attempt += 1) {
+    const { revision, state: stored } = await readPortalDocument(models);
+    const base = recovered ? await getRecoveredPortalState() : stored;
+    const changed = await mutator(base);
+    if (!changed) return base;
+    const mutated = await moveEmbeddedFiles(models, changed);
+    // Track a version per client-editable section so a browser holding an old
+    // copy of finance/expense/bill lists cannot overwrite newer changes. Compare
+    // with what is stored, which is what browsers were given.
+    const sliceRevisions = { ...(stored.sliceRevisions || {}) };
+    for (const slice of clientEditableSlices) {
+      if (JSON.stringify(stored[slice] || []) !== JSON.stringify(mutated[slice] || [])) {
+        sliceRevisions[slice] = Number(sliceRevisions[slice] || 0) + 1;
+      }
+    }
+    const next = { ...mutated, sliceRevisions };
+    try {
+      await writePortalDocument(models, next, revision);
+      const remaining = referencedFileIds(next);
+      if ([...referencedFileIds(stored)].some((fileId) => !remaining.has(fileId))) {
+        await deleteUnreferencedFiles(models, next).catch((error) => console.error("Cleaning up removed files failed", error));
+      }
+      return { ...next, revision: revision + 1 };
+    } catch (error) {
+      if (error?.status !== 409 || attempt === attempts - 1) throw error;
+    }
+  }
+  throw conflictError();
 }
 
 async function retryMongoOperation(operation, attempts = 3) {
@@ -539,7 +719,7 @@ function formatAttendanceTime(value) {
   if (typeof value === "string" && /^\d{2}:\d{2}$/.test(value)) return value;
   const date = new Date(value);
   if (Number.isNaN(date.getTime())) return "";
-  return date.toTimeString().slice(0, 5);
+  return new Intl.DateTimeFormat("en-GB", { timeZone: appTimeZone, hour: "2-digit", minute: "2-digit", hour12: false }).format(date);
 }
 
 function toPortalAttendanceRecord(record) {
@@ -604,73 +784,6 @@ function findEmployeeProfileForEmail(state, email) {
   };
 }
 
-async function syncPortalUsers(models, payload) {
-  if (!models) return;
-  // Login access is deliberately separate from an employee profile. Only a
-  // record in `logins` should create or retain a credentialed portal user.
-  const users = payload.logins || [];
-  for (const user of users) {
-    const email = user.email?.trim().toLowerCase();
-    if (!email) continue;
-    await models.PortalUser.updateOne(
-      { email },
-      {
-        $set: {
-          email,
-          name: user.name?.trim() || "",
-          role: normalizeRole(user.accessRole),
-          status: user.status || "Active",
-          updatedAt: new Date()
-        },
-        $setOnInsert: {
-          mustChangePassword: true
-        }
-      },
-      { upsert: true }
-    );
-  }
-}
-
-function toAttendanceDocument(record, now = new Date()) {
-  return {
-    ...record,
-    id: String(record.id),
-    userEmail: String(record.userEmail || "").trim().toLowerCase(),
-    userName: record.employeeName || record.userName || "",
-    employeeName: record.employeeName || record.userName || "",
-    date: String(record.date || ""),
-    status: String(record.status || "Checked In"),
-    checkIn: String(record.checkIn || ""),
-    checkOut: String(record.checkOut || ""),
-    updatedAt: now
-  };
-}
-
-async function syncPortalAttendance(models, payload) {
-  if (!models || !Array.isArray(payload.attendance)) return;
-  const activeIds = [];
-  const now = new Date();
-
-  for (const record of payload.attendance) {
-    if (!record?.id) continue;
-    const savedRecord = toAttendanceDocument(record, now);
-    activeIds.push(savedRecord.id);
-    await models.Attendance.updateOne(
-      { id: savedRecord.id },
-      {
-        $set: savedRecord,
-        $setOnInsert: {
-          createdAt: now,
-          checkInAt: now,
-          checkOutAt: savedRecord.checkOut ? now : null
-        }
-      },
-      { upsert: true }
-    );
-  }
-
-}
-
 function toBillDocument(record, now = new Date()) {
   return {
     ...record,
@@ -693,24 +806,6 @@ function toBillDocument(record, now = new Date()) {
   };
 }
 
-async function syncPortalBills(models, payload) {
-  if (!models?.Bill || !Array.isArray(payload.bills)) return;
-  const now = new Date();
-
-  for (const record of payload.bills) {
-    if (!record?.id) continue;
-    const savedRecord = toBillDocument(record, now);
-    await models.Bill.updateOne(
-      { id: savedRecord.id },
-      {
-        $set: savedRecord,
-        $setOnInsert: { createdAt: now }
-      },
-      { upsert: true }
-    );
-  }
-}
-
 function toPayslipDocument(record, employees = [], now = new Date()) {
   const employee = employees.find((item) => String(item.id) === String(record.employeeId));
   return {
@@ -727,6 +822,7 @@ function toPayslipDocument(record, employees = [], now = new Date()) {
     paidDays: Number(record.paidDays || 0),
     leaveDays: Number(record.leaveDays || 0),
     lopDays: Number(record.lopDays || 0),
+    lopDeduction: Math.max(0, Number(record.lopDeduction || 0)),
     basic: Number(record.basic || 0),
     allowances: Number(record.allowances || 0),
     allowanceNotes: String(record.allowanceNotes || ""),
@@ -739,20 +835,6 @@ function toPayslipDocument(record, employees = [], now = new Date()) {
     verifiedAt: record.verifiedAt || null,
     updatedAt: record.updatedAt || now
   };
-}
-
-async function syncPortalPayslips(models, payload) {
-  if (!models?.Payslip || !Array.isArray(payload.payslips)) return;
-  const now = new Date();
-  for (const record of payload.payslips) {
-    if (!record?.id || !record?.employeeId || !record?.month) continue;
-    const savedRecord = toPayslipDocument(record, payload.employees || [], now);
-    await models.Payslip.updateOne(
-      { id: savedRecord.id },
-      { $set: savedRecord, $setOnInsert: { createdAt: record.createdAt || now } },
-      { upsert: true }
-    );
-  }
 }
 
 function toTaskDocument(record, employees = [], now = new Date()) {
@@ -769,16 +851,6 @@ function toTaskDocument(record, employees = [], now = new Date()) {
     status: String(record.status || "todo"),
     updatedAt: record.updatedAt || now
   };
-}
-
-async function syncPortalTasks(models, payload) {
-  if (!models?.Task || !Array.isArray(payload.tasks)) return;
-  const now = new Date();
-  for (const record of payload.tasks) {
-    if (!record?.id || !record?.title) continue;
-    const savedRecord = toTaskDocument(record, payload.employees || [], now);
-    await models.Task.updateOne({ id: savedRecord.id }, { $set: savedRecord, $setOnInsert: { createdAt: record.createdAt || now } }, { upsert: true });
-  }
 }
 
 function isWebPushConfigured() {
@@ -856,11 +928,10 @@ async function savePayslipRecord(record, session) {
     { $set: savedRecord, $setOnInsert: { createdAt: now } },
     { upsert: true }
   );
-  const nextPortal = {
+  await updatePortalDocument(models, (portal) => ({
     ...portal,
     payslips: [savedRecord, ...(portal.payslips || []).filter((item) => String(item.id) !== savedRecord.id)]
-  };
-  await writePortalDocument(models, nextPortal);
+  }));
   return savedRecord;
 }
 
@@ -889,11 +960,10 @@ async function verifyPayslipRecord(id, session) {
     { id: savedRecord.id },
     { $set: { verified: true, verifiedBy: savedRecord.verifiedBy, verifiedAt, updatedAt: verifiedAt } }
   );
-  const portal = await getRecoveredPortalState();
-  await writePortalDocument(models, {
-    ...portal,
-    payslips: [savedRecord, ...(portal.payslips || []).filter((item) => String(item.id) !== savedRecord.id)]
-  });
+  const portal = await updatePortalDocument(models, (current) => ({
+    ...current,
+    payslips: [savedRecord, ...(current.payslips || []).filter((item) => String(item.id) !== savedRecord.id)]
+  }));
   return toPayslipDocument(savedRecord, portal.employees || [], verifiedAt);
 }
 
@@ -905,11 +975,10 @@ async function deletePayslipRecord(id) {
     throw error;
   }
   await models.Payslip.deleteOne({ id: String(id) });
-  const portal = await getRecoveredPortalState();
-  await writePortalDocument(models, {
+  await updatePortalDocument(models, (portal) => ({
     ...portal,
     payslips: (portal.payslips || []).filter((item) => String(item.id) !== String(id))
-  });
+  }));
 }
 
 async function deleteBillRecord(id) {
@@ -921,11 +990,10 @@ async function deleteBillRecord(id) {
   }
   const billId = String(id);
   await models.Bill.deleteOne({ id: billId });
-  const portal = await getRecoveredPortalState();
-  await writePortalDocument(models, {
+  await updatePortalDocument(models, (portal) => ({
     ...portal,
     bills: (portal.bills || []).filter((item) => String(item.id) !== billId)
-  });
+  }));
 }
 
 async function saveCashbookRecord(record, session) {
@@ -1026,6 +1094,13 @@ async function deleteCashbookRecord(id) {
   }
   await createCashbookBackup(models, [toPortalCashbookRecord(existing)], "before-delete");
   await models.Cashbook.deleteOne({ id: entryId });
+  // The portal document keeps a recovery copy of the cashbook; remove the entry
+  // there too, otherwise the merge in getPortalState would bring it back.
+  await updatePortalDocument(models, (portal) => (
+    (portal.cashbook || []).some((item) => String(item.id) === entryId)
+      ? { ...portal, cashbook: portal.cashbook.filter((item) => String(item.id) !== entryId) }
+      : null
+  ), { recovered: false });
 }
 
 async function saveLeaveRecord(record, session, { allowStatusUpdate = false } = {}) {
@@ -1042,9 +1117,21 @@ async function saveLeaveRecord(record, session, { allowStatusUpdate = false } = 
   const sessionEmployee = session?.role === "employee"
     ? findEmployeeProfileForEmail(portal, session.email)
     : null;
-  if (session?.role === "employee" && existing && String(existing.employeeId) !== String(sessionEmployee?.id)) {
-    const error = new Error("You can only change your own leave request.");
+  if (session?.role === "employee" && !sessionEmployee) {
+    const error = new Error("Your employee profile was not found. Ask Admin to link your login to an employee profile.");
     error.status = 403;
+    throw error;
+  }
+  if (session?.role === "employee" && existing && (String(existing.employeeId) !== String(sessionEmployee?.id) || existing.status !== "Pending")) {
+    const error = new Error("You can only change your own pending leave request.");
+    error.status = 403;
+    throw error;
+  }
+  const fromDate = String(record?.from || existing?.from || "");
+  const toDate = String(record?.to || existing?.to || fromDate);
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(fromDate) || !/^\d{4}-\d{2}-\d{2}$/.test(toDate) || toDate < fromDate) {
+    const error = new Error("Choose a valid leave start and end date (the end date cannot be before the start date).");
+    error.status = 400;
     throw error;
   }
   if (!String(record?.reason || existing?.reason || "").trim()) {
@@ -1062,30 +1149,36 @@ async function saveLeaveRecord(record, session, { allowStatusUpdate = false } = 
     employeeName: String(sessionEmployee?.name || existing?.employeeName || record?.employeeName || session?.name || ""),
     type: String(record?.type || existing?.type || "Casual Leave"),
     duration: String(record?.duration || existing?.duration || "Full Day Leave"),
-    from: String(record?.from || existing?.from || ""),
-    to: String(record?.to || existing?.to || ""),
+    from: fromDate,
+    to: toDate,
     reason: String(record?.reason || existing?.reason || "").trim(),
     status: allowStatusUpdate ? String(record?.status || existing?.status || "Pending") : (existing?.status || "Pending"),
-    appliedAt: String(existing?.appliedAt || record?.appliedAt || new Date().toISOString().slice(0, 10)),
+    appliedAt: String(existing?.appliedAt || record?.appliedAt || toDateString()),
     createdAt: existing?.createdAt || now,
     updatedAt: now
   };
   if (!["Pending", "Approved", "Rejected"].includes(savedRecord.status)) savedRecord.status = "Pending";
 
-  const leaves = [savedRecord, ...(portal.leaves || []).filter((item) => String(item.id) !== leaveId)];
-  await Promise.all(leaves.map((leave) => {
-    const { createdAt, ...leaveUpdate } = toPortalLeaveRecord(leave);
-    return models.Leave.updateOne(
-      { id: String(leave.id) },
-      { $set: leaveUpdate, $setOnInsert: { createdAt: createdAt || now } },
-      { upsert: true }
-    );
-  }));
-  await writePortalDocument(models, {
-    ...portal,
-    leaves,
+  // Only this leave is written: rewriting every leave from a snapshot could
+  // undo an approval made at the same moment.
+  const { createdAt: leaveCreatedAt, ...leaveUpdate } = toPortalLeaveRecord(savedRecord);
+  await models.Leave.updateOne(
+    { id: leaveId },
+    { $set: leaveUpdate, $setOnInsert: { createdAt: leaveCreatedAt || now } },
+    { upsert: true }
+  );
+  await updatePortalDocument(models, (current) => ({
+    ...current,
+    leaves: [savedRecord, ...(current.leaves || []).filter((item) => String(item.id) !== leaveId)],
     leaveCollectionEnabled: true
-  });
+  }));
+  if (!existing) {
+    try {
+      await notifyNewLeaveApplications(models, portal, { leaves: [savedRecord] });
+    } catch (error) {
+      console.error("Leave push notification failed:", error.message);
+    }
+  }
   return savedRecord;
 }
 
@@ -1154,73 +1247,254 @@ async function deleteLeaveRecord(id, session) {
     }
   }
   await models.Leave.deleteOne({ id: leaveId });
-  await writePortalDocument(models, {
-    ...portal,
-    leaves: (portal.leaves || []).filter((item) => String(item.id) !== leaveId),
+  await updatePortalDocument(models, (current) => ({
+    ...current,
+    leaves: (current.leaves || []).filter((item) => String(item.id) !== leaveId),
     leaveCollectionEnabled: true
-  });
+  }));
 }
 
-async function deleteLoginRecord(id) {
-  const models = await getModels();
-  if (!models?.PortalUser) {
-    const error = new Error("MongoDB storage is required to delete login access.");
-    error.status = 503;
-    throw error;
-  }
-  const loginId = String(id);
-  const portal = await getRecoveredPortalState();
-  const login = (portal.logins || []).find((item) => String(item.id) === loginId);
-  const emailFromGeneratedId = loginId.startsWith("LOGIN-") ? loginId.slice("LOGIN-".length) : "";
-  const email = String(login?.email || emailFromGeneratedId || "").trim().toLowerCase();
-  if (!login && !email) return;
-  if (email) await models.PortalUser.deleteOne({ email });
-  await writePortalDocument(models, {
-    ...portal,
-    logins: (portal.logins || []).filter((item) => (
-      String(item.id) !== loginId
-      && String(item.email || "").trim().toLowerCase() !== email
-    ))
-  });
+function httpError(status, message) {
+  const error = new Error(message);
+  error.status = status;
+  return error;
 }
 
-async function deleteEmployeeRecord(id) {
-  const models = await getModels();
-  if (!models) {
-    const error = new Error("MongoDB storage is required to delete employees.");
-    error.status = 503;
-    throw error;
-  }
-  const employeeId = String(id);
-  const portal = await getRecoveredPortalState();
-  const employee = (portal.employees || []).find((item) => String(item.id) === employeeId);
-  if (!employee) return;
-  const employeeEmail = String(employee.email || "").trim().toLowerCase();
-  const deletedExpenseIds = new Set((portal.expenses || [])
-    .filter((expense) => String(expense.employeeId) === employeeId)
-    .map((expense) => String(expense.id)));
-  const nextPortal = {
-    ...portal,
-    employees: (portal.employees || []).filter((item) => String(item.id) !== employeeId),
-    logins: (portal.logins || []).filter((item) => String(item.employeeId) !== employeeId && String(item.email || "").trim().toLowerCase() !== employeeEmail),
-    leaves: (portal.leaves || []).filter((item) => String(item.employeeId) !== employeeId),
-    expenses: (portal.expenses || []).filter((item) => String(item.employeeId) !== employeeId),
-    ledger: (portal.ledger || []).filter((item) => !deletedExpenseIds.has(String(item.sourceExpenseId))),
-    attendance: (portal.attendance || []).filter((item) => String(item.employeeId) !== employeeId),
-    tasks: (portal.tasks || []).filter((item) => String(item.employeeId) !== employeeId),
-    payslips: (portal.payslips || []).filter((item) => String(item.employeeId) !== employeeId)
+function requireValidEmail(email) {
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) throw httpError(400, "Enter a valid email address.");
+}
+
+// Creates (or updates) the sign-in account. A new account gets a random
+// temporary password, returned once so Admin can pass it on.
+async function upsertPortalUser(models, { email, name, role, status }) {
+  const { temporaryPassword, fields } = temporaryPasswordFields();
+  const result = await models.PortalUser.updateOne(
+    { email },
+    {
+      $set: { email, name, role: normalizeRole(role), status: status || "Active", updatedAt: new Date() },
+      $setOnInsert: fields
+    },
+    { upsert: true }
+  );
+  return result?.upsertedCount ? temporaryPassword : "";
+}
+
+async function createLoginRecord(record) {
+  const name = String(record?.name || "").trim();
+  const email = String(record?.email || "").trim().toLowerCase();
+  const accessRole = normalizeRole(record?.accessRole);
+  if (!name || !email) throw httpError(400, "Name and email are required.");
+  requireValidEmail(email);
+
+  const models = await getModelsOrNull();
+  const login = {
+    id: `LOGIN-${crypto.randomUUID()}`,
+    name,
+    email,
+    accessRole,
+    status: "Active"
   };
-  await Promise.all([
-    models.PortalUser?.deleteOne({ email: employeeEmail }),
-    models.Attendance?.deleteMany({ employeeId }),
-    models.Task?.deleteMany({ employeeId }),
-    models.Payslip?.deleteMany({ employeeId }),
-    models.Leave?.deleteMany({ employeeId })
-  ].filter(Boolean));
-  await writePortalDocument(models, nextPortal);
+
+  if (!models) {
+    const portal = normalizePortalState(await getPortalState());
+    if ((portal.logins || []).some((item) => String(item.email || "").trim().toLowerCase() === email)) {
+      throw httpError(409, "Login access already exists for this email.");
+    }
+    const nextPortal = normalizePortalState({ ...portal, logins: [login, ...(portal.logins || [])] });
+    await writePortalFile(nextPortal);
+    return { login, employees: nextPortal.employees };
+  }
+
+  // Check the user collection too, so an existing account (for example the
+  // Admin's) can never be silently re-created with a different role.
+  if (await models.PortalUser.findOne({ email }).select("_id").lean()) {
+    throw httpError(409, "Login access already exists for this email.");
+  }
+  const nextPortal = await updatePortalDocument(models, (portal) => {
+    if ((portal.logins || []).some((item) => String(item.email || "").trim().toLowerCase() === email)) {
+      throw httpError(409, "Login access already exists for this email.");
+    }
+    return normalizePortalState({ ...portal, logins: [login, ...(portal.logins || [])] });
+  });
+  const temporaryPassword = await upsertPortalUser(models, { email, name, role: accessRole, status: "Active" });
+  return { login, employees: nextPortal.employees, temporaryPassword };
 }
 
-async function updateEmployeeRecord(previousId, record) {
+async function updateLoginRecord(id, record, session) {
+  const models = await getModels();
+  if (!models?.PortalUser) throw httpError(503, "MongoDB storage is required to update login access.");
+  const loginId = String(id);
+  const name = String(record?.name || "").trim();
+  const email = String(record?.email || "").trim().toLowerCase();
+  const accessRole = normalizeRole(record?.accessRole);
+  const status = String(record?.status || "Active") === "Inactive" ? "Inactive" : "Active";
+  if (!name || !email) throw httpError(400, "Name and email are required.");
+  requireValidEmail(email);
+
+  let previousEmail = "";
+  let savedLogin = null;
+  const nextPortal = await updatePortalDocument(models, (portal) => {
+    const existing = (portal.logins || []).find((item) => String(item.id) === loginId);
+    if (!existing) throw httpError(404, "Login access was not found.");
+    previousEmail = String(existing.email || "").trim().toLowerCase();
+    if (previousEmail === session.email && (accessRole !== "admin" || status !== "Active" || email !== previousEmail)) {
+      throw httpError(400, "You cannot change your own Admin login. Ask another Admin to do it.");
+    }
+    if ((portal.logins || []).some((item) => String(item.id) !== loginId && String(item.email || "").trim().toLowerCase() === email)) {
+      throw httpError(409, "Another login already uses this email.");
+    }
+    savedLogin = { ...existing, name, email, accessRole, status };
+    return normalizePortalState({
+      ...portal,
+      logins: (portal.logins || []).map((item) => String(item.id) === loginId ? savedLogin : item)
+    });
+  });
+
+  const previousUser = await models.PortalUser.findOne({ email: previousEmail }).lean();
+  if (previousEmail && previousEmail !== email) await models.PortalUser.deleteOne({ email: previousEmail });
+  const roleChanged = previousUser && normalizeRole(previousUser.role) !== accessRole;
+  const issued = previousUser ? null : temporaryPasswordFields();
+  await models.PortalUser.updateOne(
+    { email },
+    {
+      $set: {
+        email,
+        name,
+        role: accessRole,
+        status,
+        // The same person keeps their password when only the email changes.
+        ...(previousUser?.passwordHash ? { passwordHash: previousUser.passwordHash } : {}),
+        ...(previousUser ? { mustChangePassword: previousUser.mustChangePassword !== false } : {}),
+        // A role change signs the user out so the new role applies immediately.
+        ...(roleChanged || status === "Inactive" ? { passwordChangedAt: new Date() } : {}),
+        updatedAt: new Date()
+      },
+      $setOnInsert: issued ? issued.fields : {}
+    },
+    { upsert: true }
+  );
+  return { login: savedLogin, employees: stripPortalAttachments(nextPortal).employees, temporaryPassword: issued?.temporaryPassword || "" };
+}
+
+async function deleteLoginRecord(id, session) {
+  const models = await getModels();
+  if (!models?.PortalUser) throw httpError(503, "MongoDB storage is required to delete login access.");
+  const loginId = String(id);
+  let email = "";
+  await updatePortalDocument(models, (portal) => {
+    const login = (portal.logins || []).find((item) => String(item.id) === loginId);
+    const emailFromGeneratedId = loginId.startsWith("LOGIN-") ? loginId.slice("LOGIN-".length) : "";
+    email = String(login?.email || emailFromGeneratedId || "").trim().toLowerCase();
+    if (!email) return null;
+    if (email === session?.email) throw httpError(400, "You cannot delete your own login.");
+    return {
+      ...portal,
+      logins: (portal.logins || []).filter((item) => (
+        String(item.id) !== loginId
+        && String(item.email || "").trim().toLowerCase() !== email
+      ))
+    };
+  });
+  if (email) await models.PortalUser.deleteOne({ email });
+}
+
+async function createEmployeeRecord(record) {
+  const models = await getModels();
+  if (!models?.PortalUser) throw httpError(503, "MongoDB storage is required to add employees.");
+  const name = String(record?.name || "").trim();
+  const email = String(record?.email || "").trim().toLowerCase();
+  if (!name || !email) throw httpError(400, "Enter employee name and email.");
+  requireValidEmail(email);
+  const accessRole = normalizeRole(record?.accessRole);
+  const employeeId = `EMP-${crypto.randomUUID().slice(0, 8).toUpperCase()}`;
+  const text = (value, max = 500) => String(value || "").trim().slice(0, max);
+  const employee = {
+    id: employeeId,
+    name,
+    email,
+    accessRole,
+    department: text(record?.department, 120) || "General",
+    role: text(record?.role, 120) || "Employee",
+    salary: Math.max(0, Number(record?.salary || 0)),
+    joinedAt: text(record?.joinedAt, 20),
+    birthday: text(record?.birthday, 20),
+    bloodGroup: text(record?.bloodGroup, 10),
+    address: text(record?.address, 1000),
+    mobile: text(record?.mobile, 30),
+    alternativeNumber: text(record?.alternativeNumber, 30),
+    aadhaar: text(record?.aadhaar, 30),
+    pan: text(record?.pan, 20),
+    uan: text(record?.uan, 30),
+    experience: text(record?.experience, 200),
+    qualification: text(record?.qualification, 200),
+    college: text(record?.college, 200),
+    aadhaarDocument: record?.aadhaarDocument?.url && /^https:\/\/res\.cloudinary\.com\//i.test(String(record.aadhaarDocument.url))
+      ? { name: text(record.aadhaarDocument.name, 180), type: text(record.aadhaarDocument.type, 120), url: String(record.aadhaarDocument.url) }
+      : record?.aadhaarDocument?.dataUrl && String(record.aadhaarDocument.dataUrl).length <= 1_500_000
+        ? { name: text(record.aadhaarDocument.name, 180), type: text(record.aadhaarDocument.type, 120), dataUrl: String(record.aadhaarDocument.dataUrl) }
+        : null,
+    status: "Active"
+  };
+  const login = { id: `LOGIN-${crypto.randomUUID()}`, name, email, accessRole, employeeId, status: "Active" };
+
+  if (await models.PortalUser.findOne({ email }).select("_id").lean()) {
+    throw httpError(409, "A login with this email already exists. Edit that login or employee instead.");
+  }
+  const nextPortal = await updatePortalDocument(models, (portal) => {
+    if ((portal.employees || []).some((item) => String(item.email || "").trim().toLowerCase() === email)
+      || (portal.logins || []).some((item) => String(item.email || "").trim().toLowerCase() === email)) {
+      throw httpError(409, "An employee or login with this email already exists.");
+    }
+    return {
+      ...portal,
+      employees: [employee, ...(portal.employees || [])],
+      logins: [login, ...(portal.logins || [])]
+    };
+  });
+  const temporaryPassword = await upsertPortalUser(models, { email, name, role: accessRole, status: "Active" });
+  return { employee: stripEmployeeFile(employee), login, employees: stripPortalAttachments(nextPortal).employees, temporaryPassword };
+}
+
+async function deleteEmployeeRecord(id, session) {
+  const models = await getModels();
+  if (!models) throw httpError(503, "MongoDB storage is required to delete employees.");
+  const employeeId = String(id);
+  let employeeEmail = "";
+  let found = false;
+  await updatePortalDocument(models, (portal) => {
+    const employee = (portal.employees || []).find((item) => String(item.id) === employeeId);
+    if (!employee) return null;
+    found = true;
+    employeeEmail = String(employee.email || "").trim().toLowerCase();
+    if (employeeEmail && employeeEmail === session?.email) throw httpError(400, "You cannot delete your own employee profile.");
+    const deletedExpenseIds = new Set((portal.expenses || [])
+      .filter((expense) => String(expense.employeeId) === employeeId)
+      .map((expense) => String(expense.id)));
+    return {
+      ...portal,
+      employees: (portal.employees || []).filter((item) => String(item.id) !== employeeId),
+      logins: (portal.logins || []).filter((item) => String(item.employeeId) !== employeeId && String(item.email || "").trim().toLowerCase() !== employeeEmail),
+      leaves: (portal.leaves || []).filter((item) => String(item.employeeId) !== employeeId),
+      expenses: (portal.expenses || []).filter((item) => String(item.employeeId) !== employeeId),
+      ledger: (portal.ledger || []).filter((item) => !deletedExpenseIds.has(String(item.sourceExpenseId))),
+      attendance: (portal.attendance || []).filter((item) => String(item.employeeId) !== employeeId),
+      tasks: (portal.tasks || []).filter((item) => String(item.employeeId) !== employeeId),
+      payslips: (portal.payslips || []).filter((item) => String(item.employeeId) !== employeeId)
+    };
+  });
+  if (!found) return;
+  // Older records may store the employee id as a number.
+  const idValues = Number.isFinite(Number(employeeId)) ? [employeeId, Number(employeeId)] : [employeeId];
+  await Promise.all([
+    employeeEmail ? models.PortalUser?.deleteOne({ email: employeeEmail }) : null,
+    models.Attendance?.deleteMany({ employeeId: { $in: idValues } }),
+    models.Task?.deleteMany({ employeeId: { $in: idValues } }),
+    models.Payslip?.deleteMany({ employeeId: { $in: idValues } }),
+    models.Leave?.deleteMany({ employeeId: { $in: idValues } })
+  ].filter(Boolean));
+}
+
+async function updateEmployeeRecord(previousId, record, session) {
   const models = await getModels();
   if (!models?.PortalState || !models?.PortalUser) {
     const error = new Error("MongoDB storage is required to update employees.");
@@ -1257,10 +1531,14 @@ async function updateEmployeeRecord(previousId, record) {
   const updatedEmployee = {
     ...existing,
     ...record,
+    aadhaarDocument: restoreAttachment(record?.aadhaarDocument === undefined ? existing.aadhaarDocument : record.aadhaarDocument, existing.aadhaarDocument),
     id: employeeId,
     name,
     email,
-    accessRole: normalizeRole(record?.accessRole || existing.accessRole),
+    // Only Admin may change which dashboard someone can open.
+    accessRole: session?.role === "admin"
+      ? normalizeRole(record?.accessRole || existing.accessRole)
+      : normalizeRole(existing.accessRole),
     department: String(record?.department || existing.department || "General").trim() || "General",
     role: String(record?.role || existing.role || "Employee").trim() || "Employee",
     salary: Number(record?.salary || 0),
@@ -1274,8 +1552,11 @@ async function updateEmployeeRecord(previousId, record) {
     employeeId,
     status: updatedEmployee.status
   };
+  if (oldEmail && oldEmail === session?.email && (updatedEmployee.accessRole !== normalizeRole(existing.accessRole) || email !== oldEmail)) {
+    throw httpError(400, "You cannot change your own login email or dashboard access.");
+  }
   const updateRelated = (item) => ({ ...item, employeeId, employeeName: name, ...(item.userEmail !== undefined ? { userEmail: email } : {}), ...(item.employeeEmail !== undefined ? { employeeEmail: email } : {}) });
-  const nextPortal = {
+  const applyEmployeeUpdate = (portal) => ({
     ...portal,
     employees: (portal.employees || []).map((employee) => String(employee.id) === oldId ? updatedEmployee : employee),
     logins: [syncedLogin, ...(portal.logins || []).filter((login) => String(login.id) !== String(linkedLogin?.id) && String(login.employeeId) !== oldId && String(login.email || "").trim().toLowerCase() !== oldEmail && String(login.email || "").trim().toLowerCase() !== email)],
@@ -1284,7 +1565,7 @@ async function updateEmployeeRecord(previousId, record) {
     attendance: (portal.attendance || []).map((attendance) => String(attendance.employeeId) === oldId ? updateRelated(attendance) : attendance),
     tasks: (portal.tasks || []).map((task) => String(task.employeeId) === oldId ? updateRelated(task) : task),
     payslips: (portal.payslips || []).map((payslip) => String(payslip.employeeId) === oldId ? updateRelated(payslip) : payslip)
-  };
+  });
   const previousUser = oldEmail ? await models.PortalUser.findOne({ email: oldEmail }).lean() : null;
   if (oldEmail && oldEmail !== email) await models.PortalUser.deleteOne({ email: oldEmail });
   // MongoDB cannot update the same path in both $set and $setOnInsert.
@@ -1297,11 +1578,13 @@ async function updateEmployeeRecord(previousId, record) {
     status: updatedEmployee.status,
     ...(previousUser?.passwordHash ? { passwordHash: previousUser.passwordHash } : {}),
     ...(previousUser?.mustChangePassword !== undefined ? { mustChangePassword: previousUser.mustChangePassword } : {}),
+    // A role change signs the user out so the new role applies immediately.
+    ...(previousUser && normalizeRole(previousUser.role) !== normalizeRole(updatedEmployee.accessRole) ? { passwordChangedAt: new Date() } : {}),
     updatedAt: new Date()
   };
-  const userSetOnInsert = previousUser?.mustChangePassword !== undefined
-    ? {}
-    : { mustChangePassword: true };
+  // Linking a profile to a brand-new account issues a temporary password.
+  const issuedPassword = previousUser ? null : temporaryPasswordFields();
+  const userSetOnInsert = issuedPassword ? issuedPassword.fields : {};
   await models.PortalUser.updateOne(
     { email },
     {
@@ -1316,8 +1599,8 @@ async function updateEmployeeRecord(previousId, record) {
     models.Payslip?.updateMany({ employeeId: oldId }, { $set: { employeeId, employeeName: name, employeeEmail: email, employeeRole: updatedEmployee.role, department: updatedEmployee.department } }),
     models.Leave?.updateMany({ employeeId: oldId }, { $set: { employeeId, employeeName: name } })
   ].filter(Boolean));
-  await writePortalDocument(models, nextPortal);
-  return { employee: updatedEmployee, login: syncedLogin };
+  await updatePortalDocument(models, applyEmployeeUpdate);
+  return { employee: stripEmployeeFile(updatedEmployee), login: syncedLogin, temporaryPassword: issuedPassword?.temporaryPassword || "" };
 }
 
 function isTaskOwnedBySession(task, session) {
@@ -1339,10 +1622,11 @@ async function saveTaskRecord(record, session) {
     throw error;
   }
 
+  // Employees always file tasks for themselves, whatever the request says.
   const sessionEmployee = session?.role === "employee"
-    ? findEmployeeProfileForEmail(portal, session.email)
+    ? findEmployeeProfileForEmail(portal, session.email) || { id: `LOGIN-${session.email}`, name: session.name || session.email, email: session.email }
     : null;
-  const portalEmployee = (portal.employees || []).find((item) => String(item.id) === String(record.employeeId));
+  const portalEmployee = sessionEmployee ? null : (portal.employees || []).find((item) => String(item.id) === String(record.employeeId));
   const fallbackEmployee = !models && record?.employeeId
     ? {
       id: String(record.employeeId),
@@ -1375,19 +1659,20 @@ async function saveTaskRecord(record, session) {
   }
   if (!["todo", "progress", "done"].includes(savedRecord.status)) savedRecord.status = "todo";
 
-  const nextPortal = {
-    ...portal,
-    tasks: [savedRecord, ...(portal.tasks || []).filter((item) => String(item.id) !== taskId)]
-  };
+  const applyTask = (current) => ({
+    ...current,
+    tasks: [savedRecord, ...(current.tasks || []).filter((item) => String(item.id) !== taskId)]
+  });
   if (models?.Task) {
+    const { createdAt: taskCreatedAt, ...taskUpdate } = savedRecord;
     await models.Task.updateOne(
       { id: taskId },
-      { $set: savedRecord, $setOnInsert: { createdAt: savedRecord.createdAt } },
+      { $set: taskUpdate, $setOnInsert: { createdAt: taskCreatedAt } },
       { upsert: true }
     );
-    await writePortalDocument(models, nextPortal);
+    await updatePortalDocument(models, applyTask);
   } else {
-    await writePortalFile(nextPortal);
+    await writePortalFile(applyTask(portal));
   }
   return savedRecord;
 }
@@ -1405,42 +1690,206 @@ async function deleteTaskRecord(id, session) {
     error.status = 403;
     throw error;
   }
-  const nextPortal = {
-    ...portal,
-    tasks: (portal.tasks || []).filter((item) => String(item.id) !== taskId)
-  };
+  const removeTask = (current) => ({
+    ...current,
+    tasks: (current.tasks || []).filter((item) => String(item.id) !== taskId)
+  });
   if (models?.Task) {
     await models.Task.deleteOne({ id: taskId });
-    await writePortalDocument(models, nextPortal);
+    await updatePortalDocument(models, removeTask);
   } else {
-    await writePortalFile(nextPortal);
+    await writePortalFile(removeTask(portal));
   }
 }
 
-async function savePortalState(payload) {
-  const models = await getModelsOrNull();
-  if (models) {
-    let currentPortal = normalizePortalState(null);
-    try {
-      currentPortal = await getPortalDocumentState(models);
-    } catch (error) {
-      console.error("MongoDB portalState merge read failed; saving incoming payload only:", error.message);
+// Large embedded files (receipts, Aadhaar scans) are not sent with the portal
+// list; the browser loads one on demand from /api/attachments/... instead.
+function attachmentStub(file) {
+  if (!file?.dataUrl) return file || null;
+  const { dataUrl, ...rest } = file;
+  return { ...rest, stored: true };
+}
+
+function stripEmployeeFile(employee) {
+  return employee?.aadhaarDocument?.dataUrl ? { ...employee, aadhaarDocument: attachmentStub(employee.aadhaarDocument) } : employee;
+}
+
+function stripPortalAttachments(portal) {
+  return {
+    ...portal,
+    employees: (portal.employees || []).map((employee) => (
+      employee?.aadhaarDocument?.dataUrl ? { ...employee, aadhaarDocument: attachmentStub(employee.aadhaarDocument) } : employee
+    )),
+    expenses: (portal.expenses || []).map((expense) => (
+      expense?.receipt?.dataUrl ? { ...expense, receipt: attachmentStub(expense.receipt) } : expense
+    )),
+    ledger: (portal.ledger || []).map((entry) => (
+      entry?.receipt?.dataUrl ? { ...entry, receipt: attachmentStub(entry.receipt) } : entry
+    )),
+    cashbook: (portal.cashbook || []).map((entry) => (
+      entry?.attachment?.dataUrl ? { ...entry, attachment: attachmentStub(entry.attachment) } : entry
+    ))
+  };
+}
+
+// When the browser sends back a record holding only a stub, keep the stored file.
+function restoreAttachment(incomingFile, currentFile) {
+  if (incomingFile?.stored && !incomingFile.dataUrl && (currentFile?.dataUrl || currentFile?.fileId)) return currentFile;
+  return incomingFile;
+}
+
+function restoreListAttachments(incoming = [], current = [], field) {
+  const currentById = new Map((current || []).map((item) => [String(item?.id), item]));
+  return incoming.map((item) => {
+    const existing = currentById.get(String(item?.id));
+    if (!existing || !item?.[field]?.stored) return item;
+    return { ...item, [field]: restoreAttachment(item[field], existing[field]) };
+  });
+}
+
+// Sections of the portal that Admin/HR still save as whole lists from the
+// browser. Everything else (logins, employees, leaves, attendance, tasks,
+// payslips, cashbook) has its own API and is never accepted here.
+const clientEditableSlices = ["ledger", "expenses", "bills"];
+
+function billInvoiceKey(bill) {
+  return String(bill?.invoiceNo || "").trim().toLowerCase();
+}
+
+async function savePortalSlices(payload, session) {
+  if (session?.role !== "admin" && session?.role !== "hr") throw httpError(403, "Only Admin or HR can save finance and billing records.");
+  const incomingSlices = clientEditableSlices.filter((slice) => Array.isArray(payload?.[slice]));
+  if (!incomingSlices.length) throw httpError(400, "Nothing to save.");
+  const clientRevisions = payload?.sliceRevisions || {};
+
+  for (const slice of incomingSlices) {
+    for (const item of payload[slice]) {
+      if (!item || typeof item !== "object" || !String(item.id || "").trim()) throw httpError(400, `Every ${slice} record needs an id.`);
     }
-    const nextPayload = mergePortalState(currentPortal, normalizePortalState(payload));
-    await syncPortalUsers(models, nextPayload);
-    await syncPortalAttendance(models, nextPayload);
-    await syncPortalBills(models, nextPayload);
-    await syncPortalPayslips(models, nextPayload);
-    await syncPortalTasks(models, nextPayload);
-    await writePortalDocument(models, nextPayload);
-    await notifyNewLeaveApplications(models, currentPortal, nextPayload);
-    return { saved: true, storage: "mongodb", savedAt: new Date().toISOString() };
   }
+  if (incomingSlices.includes("bills")) {
+    const seen = new Set();
+    for (const bill of payload.bills) {
+      const key = billInvoiceKey(bill);
+      if (!key) throw httpError(400, "Every bill needs an invoice number.");
+      if (seen.has(key)) throw httpError(409, `Invoice number ${bill.invoiceNo} is already used by another bill.`);
+      seen.add(key);
+    }
+  }
+
+  const models = await getModelsOrNull();
+  if (!models) {
+    const current = normalizePortalState(await getPortalState());
+    const next = { ...current };
+    for (const slice of incomingSlices) next[slice] = payload[slice];
+    await writePortalFile(next);
+    return { saved: true, storage: "json", sliceRevisions: next.sliceRevisions || {}, savedAt: new Date().toISOString() };
+  }
+
+  let previousBills = [];
+  const saved = await updatePortalDocument(models, (portal) => {
+    const currentRevisions = portal.sliceRevisions || {};
+    for (const slice of incomingSlices) {
+      if (Number(clientRevisions[slice] || 0) !== Number(currentRevisions[slice] || 0)) {
+        throw httpError(409, "Someone else changed these records at the same time. Your view was refreshed; please try again.");
+      }
+    }
+    previousBills = portal.bills || [];
+    const next = { ...portal };
+    for (const slice of incomingSlices) next[slice] = payload[slice];
+    if (next.expenses !== portal.expenses) next.expenses = restoreListAttachments(next.expenses, portal.expenses, "receipt");
+    if (next.ledger !== portal.ledger) next.ledger = restoreListAttachments(next.ledger, portal.ledger, "receipt");
+    return next;
+    // Compare against the stored portal document itself: it is exactly what the
+    // browser received from GET /api/portal, so no unseen record can be dropped.
+  }, { recovered: false });
+
+  if (incomingSlices.includes("bills") && models.Bill) {
+    const now = new Date();
+    const incomingIds = new Set(payload.bills.map((bill) => String(bill.id)));
+    const previousById = new Map(previousBills.map((bill) => [String(bill.id), JSON.stringify(bill)]));
+    for (const bill of payload.bills) {
+      if (previousById.get(String(bill.id)) === JSON.stringify(bill)) continue;
+      const savedRecord = toBillDocument(bill, now);
+      await models.Bill.updateOne({ id: savedRecord.id }, { $set: savedRecord, $setOnInsert: { createdAt: now } }, { upsert: true });
+    }
+    const removedIds = previousBills.map((bill) => String(bill.id)).filter((id) => !incomingIds.has(id));
+    if (removedIds.length) await models.Bill.deleteMany({ id: { $in: removedIds } });
+  }
+  return { saved: true, storage: "mongodb", sliceRevisions: saved.sliceRevisions || {}, savedAt: new Date().toISOString() };
+}
+
+// Employees submit their own expense claims here instead of saving the portal.
+async function createExpenseRecord(record, session) {
+  const models = await getModels();
+  if (!models) throw httpError(503, "MongoDB storage is required to submit expenses.");
+  const amount = Number(record?.amount);
+  if (!Number.isFinite(amount) || amount <= 0) throw httpError(400, "Enter a valid expense amount.");
+  const date = String(record?.date || "").trim();
+  if (date && !/^\d{4}-\d{2}-\d{2}$/.test(date)) throw httpError(400, "Enter a valid expense date.");
+  const receiptUrl = String(record?.receipt?.url || "").trim();
+  const receiptDataUrl = String(record?.receipt?.dataUrl || "");
+  let receipt = null;
+  if (/^https:\/\/res\.cloudinary\.com\//i.test(receiptUrl)) {
+    receipt = { name: String(record.receipt.name || "receipt").slice(0, 180), type: String(record.receipt.type || "").slice(0, 120), url: receiptUrl, size: Number(record.receipt.size || 0) };
+  } else if (receiptDataUrl.startsWith("data:") && receiptDataUrl.length <= 1_000_000) {
+    receipt = { name: String(record.receipt.name || "receipt").slice(0, 180), type: String(record.receipt.type || "").slice(0, 120), dataUrl: receiptDataUrl, size: Number(record.receipt.size || 0) };
+  }
+  if (!receipt) throw httpError(400, "Attach the receipt (image or PDF, up to 700 KB without cloud storage) before submitting.");
+
+  let expense = null;
+  await updatePortalDocument(models, (portal) => {
+    const employee = findEmployeeProfileForEmail(portal, session.email);
+    if (!employee) throw httpError(403, "Your employee profile was not found. Ask Admin to link your login.");
+    expense = {
+      id: `EXP-${crypto.randomUUID()}`,
+      employeeId: employee.id,
+      employeeName: employee.name,
+      category: String(record?.category || "Other").slice(0, 80),
+      amount,
+      date: date || toDateString(),
+      notes: String(record?.notes || "").trim().slice(0, 1000),
+      receipt,
+      status: "Pending",
+      submittedAt: toDateString()
+    };
+    return { ...portal, expenses: [expense, ...(portal.expenses || [])] };
+  }, { recovered: false });
+  return expense;
+}
+
+// Employees only receive their own records, never other people's salaries,
+// ID numbers, logins, finance or billing data.
+function portalForEmployee(portal, session) {
+  const email = String(session?.email || "").trim().toLowerCase();
+  const employee = findEmployeeProfileForEmail(portal, email);
+  const employeeId = String(employee?.id || "");
+  const mine = (item) => (
+    (employeeId && String(item?.employeeId) === employeeId)
+    || String(item?.employeeEmail || item?.userEmail || "").trim().toLowerCase() === email
+  );
+  return {
+    sliceRevisions: {},
+    employees: employee ? [employee] : [],
+    logins: [],
+    ledger: [],
+    bills: [],
+    cashbook: [],
+    expenses: (portal.expenses || []).filter(mine),
+    leaves: (portal.leaves || []).filter(mine),
+    attendance: (portal.attendance || []).filter(mine),
+    tasks: (portal.tasks || []).filter(mine),
+    payslips: (portal.payslips || []).filter(mine)
+  };
+}
+
+// Local JSON mode only (no MongoDB configured).
+async function savePortalState(payload) {
   await writePortalFile(payload);
   return { saved: true, storage: "json", savedAt: new Date().toISOString() };
 }
 
-async function savePortalAttendanceRecord(record) {
+async function savePortalAttendanceRecord(record, session) {
   const models = await getModelsOrNull();
   const currentPortal = models ? normalizePortalState(null) : normalizePortalState(await getPortalState());
   const normalizedInput = normalizeAttendanceEmployee(record, currentPortal.employees);
@@ -1450,20 +1899,29 @@ async function savePortalAttendanceRecord(record) {
       _id: incomingId,
       createdAt: incomingCreatedAt,
       __v,
+      checkInAt: incomingCheckInAt,
+      checkOutAt: incomingCheckOutAt,
       ...incomingRecord
     } = normalizedInput;
+    const recordId = String(normalizedInput.id);
+    const existing = await retryMongoOperation(() => models.Attendance.findOne({ id: recordId }).lean());
+    if (session?.role === "employee" && existing && String(existing.userEmail || "").trim().toLowerCase() !== session.email) {
+      throw httpError(403, "You can only update your own attendance.");
+    }
+    const checkOut = String(normalizedInput.checkOut || "");
     const savedRecord = {
       ...incomingRecord,
-      id: String(normalizedInput.id),
+      id: recordId,
       userEmail: String(normalizedInput.userEmail || "").trim().toLowerCase(),
       userName: normalizedInput.employeeName || normalizedInput.userName || "",
       employeeName: normalizedInput.employeeName || normalizedInput.userName || "",
       date: String(normalizedInput.date),
       status: String(normalizedInput.status || "Checked In"),
       checkIn: String(normalizedInput.checkIn || ""),
-      checkOut: String(normalizedInput.checkOut || ""),
-      checkInAt: normalizedInput.checkInAt || now,
-      checkOutAt: normalizedInput.checkOut ? now : null,
+      checkOut,
+      // Keep the original timestamps; only set them the first time.
+      checkInAt: existing?.checkInAt || now,
+      checkOutAt: checkOut ? (existing?.checkOutAt || now) : null,
       updatedAt: now
     };
 
@@ -1474,15 +1932,13 @@ async function savePortalAttendanceRecord(record) {
     ));
     const savedPortalRecord = toPortalAttendanceRecord(savedRecord);
     try {
-      const currentPortalDocument = await getPortalDocumentState(models);
-      const nextPortal = {
-        ...currentPortalDocument,
+      await updatePortalDocument(models, (portal) => ({
+        ...portal,
         attendance: mergeAttendanceRecords(
-          (currentPortalDocument.attendance || []).filter((item) => String(item.id) !== savedPortalRecord.id),
+          (portal.attendance || []).filter((item) => String(item.id) !== savedPortalRecord.id),
           [savedPortalRecord]
         )
-      };
-      await writePortalDocument(models, nextPortal);
+      }), { recovered: false });
     } catch (error) {
       console.error("MongoDB portalState attendance backup failed:", error.message);
     }
@@ -1511,33 +1967,29 @@ async function hydrateAttendanceRecordForSession(record, session) {
   if (session?.role !== "employee") return record;
   const portal = await getRecoveredPortalState();
   const employee = findEmployeeProfileForEmail(portal, session.email);
-  if (!employee) return record;
+  if (!employee) throw httpError(403, "Your employee profile was not found. Ask Admin to link your login.");
+  // Employees always mark attendance for themselves.
   return {
     ...record,
-    employeeId: employee.id || record.employeeId,
-    employeeName: employee.name || record.employeeName || session.name,
-    userEmail: employee.email || session.email || record.userEmail
+    employeeId: employee.id,
+    employeeName: employee.name || session.name,
+    userEmail: session.email
   };
 }
 
 async function deletePortalAttendanceRecord(recordId) {
   const id = String(recordId || "").trim();
-  if (!id) {
-    const error = new Error("Attendance record id is required.");
-    error.status = 400;
-    throw error;
-  }
+  if (!id) throw httpError(400, "Attendance record id is required.");
 
   const models = await getModelsOrNull();
   if (models) {
     await retryMongoOperation(() => models.Attendance.deleteOne({ id }));
-    const currentPortal = normalizePortalState(await getPortalState());
-    await writePortalDocument(models, {
-      ...currentPortal,
-      attendance: (currentPortal.attendance || []).filter((record) => String(record.id) !== id)
-    });
+    await updatePortalDocument(models, (portal) => (
+      (portal.attendance || []).some((record) => String(record.id) === id)
+        ? { ...portal, attendance: portal.attendance.filter((record) => String(record.id) !== id) }
+        : null
+    ), { recovered: false });
     return {
-      ...(await getPortalState()),
       deleted: true,
       storage: "mongodb",
       deletedId: id,
@@ -1558,28 +2010,37 @@ function findUserInPortalPayload(payload, email) {
   const users = [...(payload?.logins || []), ...(payload?.employees || [])];
   const user = users.find((item) => item.email?.trim().toLowerCase() === email);
   if (!user) return null;
-  return { email, name: user.name || "", role: normalizeRole(user.accessRole), mustChangePassword: true };
+  return { email, name: user.name || "", role: normalizeRole(user.accessRole), mustChangePassword: true, stored: true };
 }
 
 async function findRegisteredUser(email) {
-  if (email === roles.hr.email) return { email, name: roles.hr.title, role: "hr", mustChangePassword: true };
+  const normalizedEmail = String(email || "").trim().toLowerCase();
+  if (!normalizedEmail) return null;
 
   const models = await getModelsOrNull();
   if (models) {
-    const user = await models.PortalUser.findOne({ email }).lean();
+    // A stored portal user always wins, so a changed HR/Admin password is
+    // honoured and a removed login stops working.
+    const user = await models.PortalUser.findOne({ email: normalizedEmail }).lean();
     if (user) {
       return {
-        email,
+        email: normalizedEmail,
         name: user.name || "",
         role: normalizeRole(user.role),
+        status: user.status || "Active",
         passwordHash: user.passwordHash || "",
-        mustChangePassword: user.mustChangePassword !== false
+        passwordChangedAt: user.passwordChangedAt || null,
+        mustChangePassword: user.mustChangePassword !== false,
+        stored: true
       };
     }
   }
 
-  if (email === roles.admin.email) return { email, name: "Saya Nezrin", role: "admin", passwordHash: "", mustChangePassword: true };
-  return findUserInPortalPayload(await readPortalFile(), email);
+  if (bootstrapAdmin.email && bootstrapAdmin.password && normalizedEmail === bootstrapAdmin.email) {
+    return { email: normalizedEmail, name: bootstrapAdmin.name, role: "admin", passwordHash: "", mustChangePassword: true, builtIn: true };
+  }
+  if (models) return null;
+  return findUserInPortalPayload(await readPortalFile(), normalizedEmail);
 }
 
 async function getNextId(model) {
@@ -1593,19 +2054,12 @@ async function getPeopleModels() {
   return models;
 }
 
-async function getTimeSummary() {
-  const { TimeLog } = await getPeopleModels();
-  const logs = await TimeLog.find({}).sort({ createdAt: -1 }).lean();
-  return {
-    totalHours: logs.reduce((sum, log) => sum + Number(log.hours || 0), 0),
-    submittedHours: logs.filter((log) => log.submitted).reduce((sum, log) => sum + Number(log.hours || 0), 0),
-    notSubmittedHours: logs.filter((log) => !log.submitted).reduce((sum, log) => sum + Number(log.hours || 0), 0),
-    logs
-  };
-}
+const appTimeZone = process.env.APP_TIME_ZONE || "Asia/Kolkata";
 
-function toDateString() {
-  return new Date().toISOString().slice(0, 10);
+// Calendar date in the company's time zone (servers run in UTC, which put
+// early-morning check-ins on the previous day).
+function toDateString(value = new Date()) {
+  return new Intl.DateTimeFormat("en-CA", { timeZone: appTimeZone, year: "numeric", month: "2-digit", day: "2-digit" }).format(value);
 }
 
 const app = express();
@@ -1638,26 +2092,52 @@ app.use(cors({
     }
     callback(new Error("Origin is not allowed by CORS."));
   },
-  credentials: false
+  credentials: false,
+  exposedHeaders: ["X-Session-Token", "X-Attachment-Name"]
 }));
 app.use(express.json({ limit: "10mb" }));
 
-app.use((req, res, next) => {
-  const isPublicApi = req.path.startsWith("/api/auth")
-    || req.path === "/api/bootstrap"
-    || req.path.startsWith("/api/health")
-    || req.path === "/api/ping";
-  if (!req.path.startsWith("/api") || isPublicApi) return next();
+app.use(async (req, res, next) => {
+  // Express matches routes case-insensitively, so the access check must too.
+  const pathValue = req.path.toLowerCase().replace(/\/+$/, "") || "/";
+  const isPublicApi = pathValue.startsWith("/api/auth/")
+    || pathValue.startsWith("/api/health")
+    || pathValue === "/api/ping";
+  if (!(pathValue === "/api" || pathValue.startsWith("/api/")) || isPublicApi) return next();
 
-  const session = validateBearerToken(req.get("authorization"));
-  if (!session) return res.status(401).json({ error: "Authentication required." });
-  if (!isAllowed(session, req.path, req.method)) return res.status(403).json({ error: "This role cannot access this API route." });
+  try {
+    const session = validateBearerToken(req.get("authorization"));
+    if (!session) return res.status(401).json({ error: "Authentication required." });
 
-  req.session = session;
-  next();
+    // Re-check the account on every request so deleted logins, role changes
+    // and password changes/resets take effect immediately.
+    const registered = await findRegisteredUser(session.email);
+    if (!registered || registered.role !== session.role || String(registered.status || "Active").toLowerCase() === "inactive") {
+      return res.status(401).json({ error: "Your login access has changed. Please sign in again." });
+    }
+    const passwordChangedAtMs = registered.passwordChangedAt ? new Date(registered.passwordChangedAt).getTime() : 0;
+    const issuedAtMs = Number(session.issuedAtMs || 0) || Number(session.issuedAt || 0) * 1000;
+    if (passwordChangedAtMs && issuedAtMs < passwordChangedAtMs) {
+      return res.status(401).json({ error: "Your password was changed. Please sign in again." });
+    }
+    if (session.mustChangePassword) {
+      return res.status(403).json({ error: "Change your initial password before continuing.", code: "PASSWORD_CHANGE_REQUIRED" });
+    }
+    if (!isAllowed(session, pathValue, req.method)) return res.status(403).json({ error: "This role cannot access this API route." });
+
+    req.session = { ...session, name: registered.name || session.name };
+    // Sliding sign-in: hand an active user a fresh token now and then, so only
+    // a week without using the app signs them out.
+    if (Math.floor(Date.now() / 1000) - Number(session.issuedAt || 0) >= sessionRenewAfterSeconds) {
+      res.set("X-Session-Token", createToken({ email: session.email, name: req.session.name, role: session.role, provider: session.provider }));
+    }
+    next();
+  } catch (error) {
+    next(error);
+  }
 });
 
-app.get("/", (_req, res) => res.json({ ok: true, service: "InspitePeople.Api.Node" }));
+app.get("/", (_req, res) => res.json({ ok: true, service: "ProntotechPeople.Api.Node" }));
 app.get("/api/health", (_req, res) => {
   res.json({
     ok: true,
@@ -1675,7 +2155,7 @@ app.get("/api/health/mongodb", async (_req, res) => {
     });
   }
 
-  const models = await getModelsOrNull();
+  const models = await getModelsOrNull().catch(() => null);
   res.json({
     ok: true,
     checkedAt: new Date().toISOString(),
@@ -1713,7 +2193,7 @@ app.post("/api/notifications/subscriptions", async (req, res, next) => {
 
 app.get("/api/ping", async (_req, res) => {
   const checkedAt = new Date().toISOString();
-  const models = await getModelsOrNull();
+  const models = await getModelsOrNull().catch(() => null);
   if (!models) {
     return res.json({
       ok: true,
@@ -1732,48 +2212,62 @@ app.get("/api/ping", async (_req, res) => {
   });
 });
 
-app.post("/api/auth/password", async (req, res) => {
-  const email = String(req.body.email || "").trim().toLowerCase();
-  const selectedRole = normalizeRole(req.body.selectedRole);
-  const password = String(req.body.password || "").trim();
+app.post("/api/auth/password", async (req, res, next) => {
+  try {
+    if (!tokenSecret) throw authConfigError();
+    const email = String(req.body?.email || "").trim().toLowerCase();
+    const selectedRole = normalizeRole(req.body?.selectedRole);
+    const password = String(req.body?.password || "").trim();
 
-  const registered = await findRegisteredUser(email);
+    const registered = await findRegisteredUser(email);
+    const isInactive = String(registered?.status || "Active").toLowerCase() === "inactive";
 
-  if (email === roles.admin.email && selectedRole === "admin" && !registered?.passwordHash && password === roles.admin.password) {
-    const user = { email, name: "Saya Nezrin", role: "admin", provider: "password", mustChangePassword: true };
-    return res.json({ token: createToken(user), user });
+    if (registered && !isInactive && isBootstrapAdminPassword(email, password, registered) && selectedRole === "admin") {
+      const user = { email, name: registered.name || bootstrapAdmin.name, role: "admin", provider: "password", mustChangePassword: true };
+      return res.json({ token: createToken(user), user });
+    }
+
+    if (!registered || isInactive || registered.role !== selectedRole || !verifyUserPassword(password, registered)) {
+      return res.status(401).json({ error: "Invalid password login." });
+    }
+
+    // Upgrade legacy HMAC hashes to salted scrypt hashes on successful sign-in.
+    if (registered.stored && isLegacyPasswordHash(registered.passwordHash)) {
+      const models = await getModelsOrNull();
+      await models?.PortalUser.updateOne({ email }, { $set: { passwordHash: hashPassword(password), updatedAt: new Date() } });
+    }
+
+    const user = {
+      email,
+      name: registered.name,
+      role: selectedRole,
+      provider: "password",
+      mustChangePassword: !registered.passwordHash || registered.mustChangePassword === true
+    };
+    res.json({ token: createToken(user), user });
+  } catch (error) {
+    next(error);
   }
-
-  if (!registered || registered.role !== selectedRole || !verifyUserPassword(password, registered)) {
-    return res.status(401).json({ error: "Invalid password login." });
-  }
-
-  const user = {
-    email,
-    name: registered.name,
-    role: selectedRole,
-    provider: "password",
-    mustChangePassword: !registered.passwordHash || registered.mustChangePassword === true
-  };
-  res.json({ token: createToken(user), user });
 });
 
-app.post("/api/auth/change-password", async (req, res) => {
+app.post("/api/auth/change-password", async (req, res, next) => {
+  try {
   const session = validateBearerToken(req.get("authorization"));
   if (!session) return res.status(401).json({ error: "Authentication required." });
 
-  const currentPassword = String(req.body.currentPassword || "").trim();
-  const newPassword = String(req.body.newPassword || "").trim();
-  if (newPassword.length < 6) return res.status(400).json({ error: "New password must be at least 6 characters." });
+  const currentPassword = String(req.body?.currentPassword || "").trim();
+  const newPassword = String(req.body?.newPassword || "").trim();
+  if (newPassword.length < 8 || !/[A-Za-z]/.test(newPassword) || !/\d/.test(newPassword)) {
+    return res.status(400).json({ error: "New password must be at least 8 characters and include letters and numbers." });
+  }
   if (newPassword === currentPassword) return res.status(400).json({ error: "Choose a new password that is different from the initial password." });
 
   const models = await getModels();
   if (!models) return res.status(503).json({ error: "MongoDB storage is required to change passwords." });
 
   const registered = await findRegisteredUser(session.email);
-  const currentPasswordValid = session.email === roles.admin.email && !registered?.passwordHash
-    ? currentPassword === roles.admin.password
-    : verifyUserPassword(currentPassword, registered);
+  const currentPasswordValid = isBootstrapAdminPassword(session.email, currentPassword, registered)
+    || verifyUserPassword(currentPassword, registered);
   if (!registered || registered.role !== session.role || !currentPasswordValid) {
     return res.status(401).json({ error: "Current password is incorrect." });
   }
@@ -1796,12 +2290,17 @@ app.post("/api/auth/change-password", async (req, res) => {
 
   const user = { ...session, provider: "password", mustChangePassword: false };
   res.json({ token: createToken(user), user });
+  } catch (error) {
+    next(error);
+  }
 });
 
-app.post("/api/auth/reset-password", async (req, res) => {
+app.post("/api/auth/reset-password", async (req, res, next) => {
+  try {
   const session = validateBearerToken(req.get("authorization"));
-  if (!session) return res.status(401).json({ error: "Authentication required." });
-  if (session.role !== "admin") return res.status(403).json({ error: "Only Admin can reset passwords." });
+  if (!session || session.mustChangePassword) return res.status(401).json({ error: "Authentication required." });
+  const sessionUser = await findRegisteredUser(session.email);
+  if (session.role !== "admin" || sessionUser?.role !== "admin") return res.status(403).json({ error: "Only Admin can reset passwords." });
 
   const email = String(req.body.email || "").trim().toLowerCase();
   const role = normalizeRole(req.body.role || "employee");
@@ -1815,6 +2314,7 @@ app.post("/api/auth/reset-password", async (req, res) => {
     return res.status(404).json({ error: "Login user was not found for this dashboard." });
   }
 
+  const { temporaryPassword, fields } = temporaryPasswordFields();
   await models.PortalUser.updateOne(
     { email },
     {
@@ -1823,22 +2323,19 @@ app.post("/api/auth/reset-password", async (req, res) => {
         name: registered.name || "",
         role,
         status: "Active",
-        mustChangePassword: true,
+        ...fields,
+        // Signs out every existing session of this user.
+        passwordChangedAt: new Date(),
         updatedAt: new Date()
-      },
-      $unset: {
-        passwordHash: "",
-        passwordChangedAt: ""
       }
     },
     { upsert: true }
   );
 
-  res.json({
-    reset: true,
-    email,
-    initialPassword: initialPasswordForUser({ name: registered.name, email })
-  });
+  res.json({ reset: true, email, temporaryPassword });
+  } catch (error) {
+    next(error);
+  }
 });
 
 app.post("/api/auth/google", async (req, res) => {
@@ -1846,11 +2343,12 @@ app.post("/api/auth/google", async (req, res) => {
   try {
     const ticket = await googleClient.verifyIdToken({ idToken: req.body.credential, audience: googleClientId });
     const payload = ticket.getPayload();
+    if (!payload?.email || payload.email_verified !== true) return res.status(401).json({ error: "This Google account email is not verified." });
     const email = payload.email.trim().toLowerCase();
     const selectedRole = normalizeRole(req.body.selectedRole);
     const registered = await findRegisteredUser(email);
     const role = registered?.role;
-    if (!registered || role !== selectedRole) return res.status(401).json({ error: "This Google account is not registered for dashboard access." });
+    if (!registered || role !== selectedRole || String(registered.status || "Active").toLowerCase() === "inactive") return res.status(401).json({ error: "This Google account is not registered for dashboard access." });
     const user = { email, name: registered.name || payload.name || email, role, provider: "google", picture: payload.picture };
     res.json({ token: createToken(user), user });
   } catch {
@@ -1860,16 +2358,48 @@ app.post("/api/auth/google", async (req, res) => {
 
 app.get("/api/portal", async (req, res, next) => {
   try {
-    const portal = await getPortalState();
+    let state = await getPortalState();
+    // One-time move of files saved inside records before they had their own
+    // collection. A failure here never blocks loading the portal.
+    if (hasEmbeddedFiles(state) && req.session?.role !== "employee") {
+      const models = await getModelsOrNull();
+      if (models?.PortalFile) {
+        try {
+          await updatePortalDocument(models, (portal) => portal, { recovered: false });
+          state = await getPortalState();
+        } catch (error) {
+          console.error("Moving stored files to their own collection failed", error);
+        }
+      }
+    }
+    const portal = stripPortalAttachments(state);
     if (req.session?.role !== "employee") return res.json(portal);
-    const employee = findEmployeeProfileForEmail(portal, req.session.email);
-    res.json({
-      ...portal,
-      payslips: (portal.payslips || []).filter((item) => (
-        String(item.employeeId) === String(employee?.id)
-        || String(item.employeeEmail || "").trim().toLowerCase() === req.session.email
-      ))
-    });
+    res.json(portalForEmployee(portal, req.session));
+  } catch (error) {
+    next(error);
+  }
+});
+
+app.get("/api/attachments/:kind/:id", async (req, res, next) => {
+  try {
+    const kind = String(req.params.kind || "").toLowerCase();
+    const id = String(req.params.id || "");
+    const portal = await getPortalState();
+    const isManager = req.session.role === "admin" || req.session.role === "hr";
+    const ownEmployee = findEmployeeProfileForEmail(portal, req.session.email);
+    let file = null;
+    if (kind === "expense") {
+      const expense = (portal.expenses || []).find((item) => String(item.id) === id)
+        || (portal.ledger || []).find((item) => String(item.id) === id);
+      if (expense && (isManager || String(expense.employeeId) === String(ownEmployee?.id))) file = expense.receipt;
+    } else if (kind === "employee") {
+      const employee = (portal.employees || []).find((item) => String(item.id) === id);
+      if (employee && (isManager || String(employee.id) === String(ownEmployee?.id))) file = employee.aadhaarDocument;
+    }
+    file = await readStoredFile(file);
+    if (!file?.dataUrl && !file?.url) return res.status(404).json({ error: "The file was not found." });
+    res.set("Cache-Control", "private, max-age=300");
+    res.json({ name: file.name || "attachment", type: file.type || "", dataUrl: file.dataUrl || "", url: file.url || "" });
   } catch (error) {
     next(error);
   }
@@ -2032,6 +2562,16 @@ app.post("/api/cashbook/upload-signature", (req, res) => {
   res.json({ cloudName: config.cloudName, apiKey: config.apiKey, folder: cloudinaryFolder, timestamp, signature });
 });
 
+app.post("/api/uploads/receipt-signature", (req, res) => {
+  const config = getCloudinaryConfig();
+  if (!config) return res.status(503).json({ error: "Cloud receipt storage is not configured." });
+  const timestamp = Math.floor(Date.now() / 1000);
+  const signature = crypto.createHash("sha1")
+    .update(`folder=${cloudinaryReceiptFolder}&timestamp=${timestamp}${config.apiSecret}`)
+    .digest("hex");
+  res.json({ cloudName: config.cloudName, apiKey: config.apiKey, folder: cloudinaryReceiptFolder, timestamp, signature });
+});
+
 app.post("/api/cashbook", async (req, res, next) => {
   try {
     if (req.session.role !== "admin" && req.session.role !== "hr") return res.status(403).json({ error: "Only Admin or Accountant can add cashbook entries." });
@@ -2105,10 +2645,46 @@ app.delete("/api/leaves/:id", async (req, res, next) => {
   }
 });
 
+app.post("/api/logins", async (req, res, next) => {
+  try {
+    if (req.session.role !== "admin") return res.status(403).json({ error: "Only Admin can add login access." });
+    res.status(201).json(await createLoginRecord(req.body));
+  } catch (error) {
+    next(error);
+  }
+});
+
+app.put("/api/logins/:id", async (req, res, next) => {
+  try {
+    if (req.session.role !== "admin") return res.status(403).json({ error: "Only Admin can change login access." });
+    res.json(await updateLoginRecord(req.params.id, req.body, req.session));
+  } catch (error) {
+    next(error);
+  }
+});
+
+app.post("/api/employees", async (req, res, next) => {
+  try {
+    if (req.session.role !== "admin") return res.status(403).json({ error: "Only Admin can add employees." });
+    res.status(201).json(await createEmployeeRecord(req.body));
+  } catch (error) {
+    next(error);
+  }
+});
+
+app.post("/api/expenses", async (req, res, next) => {
+  try {
+    if (req.session.role !== "employee") return res.status(403).json({ error: "Admin and HR add expenses from the finance screen." });
+    res.status(201).json(await createExpenseRecord(req.body, req.session));
+  } catch (error) {
+    next(error);
+  }
+});
+
 app.delete("/api/logins/:id", async (req, res, next) => {
   try {
     if (req.session.role !== "admin") return res.status(403).json({ error: "Only Admin can delete login access." });
-    await deleteLoginRecord(req.params.id);
+    await deleteLoginRecord(req.params.id, req.session);
     res.status(204).end();
   } catch (error) {
     next(error);
@@ -2118,7 +2694,7 @@ app.delete("/api/logins/:id", async (req, res, next) => {
 app.delete("/api/employees/:id", async (req, res, next) => {
   try {
     if (req.session.role !== "admin") return res.status(403).json({ error: "Only Admin can delete employees." });
-    await deleteEmployeeRecord(req.params.id);
+    await deleteEmployeeRecord(req.params.id, req.session);
     res.status(204).end();
   } catch (error) {
     next(error);
@@ -2128,7 +2704,7 @@ app.delete("/api/employees/:id", async (req, res, next) => {
 app.put("/api/employees/:id", async (req, res, next) => {
   try {
     if (req.session.role !== "admin" && req.session.role !== "hr") return res.status(403).json({ error: "Only Admin or HR can update employee details." });
-    res.json(await updateEmployeeRecord(req.params.id, req.body));
+    res.json(await updateEmployeeRecord(req.params.id, req.body, req.session));
   } catch (error) {
     next(error);
   }
@@ -2143,7 +2719,7 @@ app.get("/api/portal/me", async (req, res, next) => {
     const attendance = (portal.attendance || [])
       .map((record) => normalizeAttendanceEmployee(record, portal.employees))
       .filter((record) => record.userEmail?.trim().toLowerCase() === email || record.employeeId === employee.id);
-    res.json({ employee, attendance });
+    res.json({ employee: stripPortalAttachments({ employees: [employee] }).employees[0], attendance });
   } catch (error) {
     next(error);
   }
@@ -2154,7 +2730,7 @@ app.get("/api/portal/recover", async (req, res, next) => {
     if (req.session?.role !== "admin") return res.status(403).json({ error: "Only Admin can recover portal data." });
     const models = await getModelsOrNull();
     if (!models) return res.status(503).json({ error: "Shared database storage is required for recovery." });
-    res.json(await getRecoveredPortalState());
+    res.json(stripPortalAttachments(await getRecoveredPortalState()));
   } catch (error) {
     next(error);
   }
@@ -2178,10 +2754,7 @@ app.get("/api/public/attendance", async (_req, res, next) => {
 
 app.put("/api/portal", async (req, res, next) => {
   try {
-    const payload = req.session.role === "employee"
-      ? { ...req.body, payslips: (await getPortalState()).payslips || [] }
-      : req.body;
-    res.json(await savePortalState(payload));
+    res.json(await savePortalSlices(req.body, req.session));
   } catch (error) {
     next(error);
   }
@@ -2194,7 +2767,7 @@ app.post("/api/portal/attendance-record", async (req, res, next) => {
       return res.status(503).json({ error: "Shared database storage is required for attendance." });
     }
     const record = await hydrateAttendanceRecordForSession(req.body?.record, req.session);
-    if (!record?.id || !record?.employeeId || !record?.date) {
+    if (!record?.id || !record?.employeeId || !/^\d{4}-\d{2}-\d{2}$/.test(String(record?.date || ""))) {
       return res.status(400).json({ error: "Attendance record is incomplete." });
     }
 
@@ -2204,7 +2777,7 @@ app.post("/api/portal/attendance-record", async (req, res, next) => {
       status: String(record.status || "Checked In"),
       checkIn: String(record.checkIn || ""),
       checkOut: String(record.checkOut || "")
-    });
+    }, req.session);
     res.json(savedPortal);
   } catch (error) {
     next(error);
@@ -2218,7 +2791,7 @@ app.post("/api/public/attendance-record", async (req, res, next) => {
       return res.status(503).json({ error: "Shared database storage is required for attendance." });
     }
     const record = req.body?.record;
-    if (!record?.id || !record?.employeeId || !record?.date) {
+    if (!record?.id || !record?.employeeId || !/^\d{4}-\d{2}-\d{2}$/.test(String(record?.date || ""))) {
       return res.status(400).json({ error: "Attendance record is incomplete." });
     }
 
@@ -2228,7 +2801,7 @@ app.post("/api/public/attendance-record", async (req, res, next) => {
       status: String(record.status || "Checked In"),
       checkIn: String(record.checkIn || ""),
       checkOut: String(record.checkOut || "")
-    });
+    }, req.session);
     res.json(savedPortal);
   } catch (error) {
     next(error);
@@ -2243,146 +2816,27 @@ app.delete("/api/portal/attendance-record/:id", async (req, res, next) => {
   }
 });
 
-app.get("/api/bootstrap", async (_req, res) => {
-  try {
-    res.json({
-      employee,
-      modules,
-      lists,
-      candidates: await (await getPeopleModels()).Candidate.find({}).sort({ createdAt: -1 }).lean(),
-      timeSummary: await getTimeSummary(),
-      tasks: await (await getPeopleModels()).Task.find({}).sort({ createdAt: -1 }).lean()
-    });
-  } catch (error) {
-    res.json({
-      employee: null,
-      modules: [],
-      lists: {},
-      candidates: [],
-      timeSummary: { totalHours: 0, submittedHours: 0, pendingHours: 0, logs: [] },
-      tasks: [],
-      warning: "Bootstrap data is unavailable.",
-      detail: process.env.NODE_ENV === "production" ? null : error.message
-    });
-  }
-});
-
-app.get("/api/employee", (_req, res) => res.json(employee));
-app.get("/api/modules", (_req, res) => res.json(modules));
-app.get("/api/lists/:module", (req, res) => {
-  const columns = lists[req.params.module];
-  if (!columns) return res.sendStatus(404);
-  res.json(columns);
-});
-
-app.get("/api/time/summary", async (_req, res, next) => {
-  try {
-    res.json(await getTimeSummary());
-  } catch (error) {
-    next(error);
-  }
-});
-
-app.post("/api/time/logs", async (req, res, next) => {
-  try {
-    const { TimeLog } = await getPeopleModels();
-    const log = {
-      id: await getNextId(TimeLog),
-      project: req.body.project,
-      job: req.body.job,
-      notes: req.body.notes,
-      billable: Boolean(req.body.billable),
-      hours: Number(req.body.hours || 0),
-      submitted: false,
-      createdAt: new Date()
-    };
-    await TimeLog.create(log);
-    res.status(201).location(`/api/time/logs/${log.id}`).json(log);
-  } catch (error) {
-    next(error);
-  }
-});
-
-app.get("/api/candidates", async (_req, res, next) => {
-  try {
-    const { Candidate } = await getPeopleModels();
-    res.json(await Candidate.find({}).sort({ createdAt: -1 }).lean());
-  } catch (error) {
-    next(error);
-  }
-});
-
-app.post("/api/candidates", async (req, res, next) => {
-  try {
-    const { Candidate } = await getPeopleModels();
-    const candidate = {
-      id: await getNextId(Candidate),
-      firstName: req.body.firstName,
-      lastName: req.body.lastName,
-      email: req.body.email,
-      officialEmail: req.body.officialEmail,
-      status: req.body.status,
-      department: req.body.department,
-      sourceOfHire: req.body.sourceOfHire,
-      pan: req.body.pan,
-      uan: req.body.uan,
-      phone: req.body.phone,
-      joiningDate: req.body.joiningDate,
-      createdAt: new Date()
-    };
-    await Candidate.create(candidate);
-    res.status(201).location(`/api/candidates/${candidate.id}`).json(candidate);
-  } catch (error) {
-    next(error);
-  }
-});
-
-app.delete("/api/candidates/:id", async (req, res, next) => {
-  try {
-    const { Candidate } = await getPeopleModels();
-    const result = await Candidate.deleteOne({ id: Number(req.params.id) });
-    res.sendStatus(result.deletedCount ? 204 : 404);
-  } catch (error) {
-    next(error);
-  }
-});
-
-app.get("/api/attendance/today", async (req, res, next) => {
-  try {
-    const { Attendance } = await getPeopleModels();
-    const record = await Attendance.findOne({ userEmail: req.query.userEmail, date: toDateString() }).sort({ id: -1 }).lean();
-    res.json(record || null);
-  } catch (error) {
-    next(error);
-  }
-});
-
-app.get("/api/attendance", async (req, res, next) => {
-  try {
-    const { Attendance } = await getPeopleModels();
-    res.json(await Attendance.find({ userEmail: req.query.userEmail }).sort({ date: -1, id: -1 }).lean());
-  } catch (error) {
-    next(error);
-  }
-});
-
 app.post("/api/attendance/check-in", async (req, res, next) => {
   try {
     const { Attendance } = await getPeopleModels();
-    const userEmail = req.body.userEmail || "unknown@inspite.local";
+    // Employees can only check themselves in; Admin/HR may name an employee.
+    const userEmail = req.session.role === "employee"
+      ? req.session.email
+      : String(req.body?.userEmail || "").trim().toLowerCase();
+    if (!userEmail) return res.status(400).json({ error: "Employee email is required." });
     const today = toDateString();
     const existing = await Attendance.findOne({ userEmail, date: today }).sort({ id: -1 }).lean();
     if (existing && !existing.checkOutAt) return res.status(201).json(existing);
     const record = {
       id: await getNextId(Attendance),
-      employeeId: Number(req.body.employeeId || 0),
+      employeeId: String(req.body?.employeeId || ""),
       userEmail,
-      userName: req.body.userName || userEmail,
+      userName: String(req.body?.userName || userEmail),
       date: today,
       checkInAt: new Date(),
       checkOutAt: null,
       workedSeconds: existing?.workedSeconds || 0,
-      status: req.body.status || "In"
+      status: String(req.body?.status || "In")
     };
     await Attendance.create(record);
     res.status(201).location(`/api/attendance/${record.id}`).json(record);
@@ -2395,9 +2849,13 @@ app.post("/api/attendance/check-out", async (req, res, next) => {
   try {
     const { Attendance } = await getPeopleModels();
     const today = toDateString();
-    const record = await Attendance.findOne({ userEmail: req.body.userEmail, date: today, checkOutAt: null }).sort({ id: -1 }).lean();
+    const userEmail = req.session.role === "employee"
+      ? req.session.email
+      : String(req.body?.userEmail || "").trim().toLowerCase();
+    if (!userEmail) return res.status(400).json({ error: "Employee email is required." });
+    const record = await Attendance.findOne({ userEmail, date: today, checkOutAt: null }).sort({ id: -1 }).lean();
     if (!record) {
-      const latest = await Attendance.findOne({ userEmail: req.body.userEmail, date: today }).sort({ id: -1 }).lean();
+      const latest = await Attendance.findOne({ userEmail, date: today }).sort({ id: -1 }).lean();
       return latest ? res.json(latest) : res.sendStatus(404);
     }
     const checkOutAt = new Date();
@@ -2453,7 +2911,7 @@ app.delete("/api/tasks/:id", async (req, res, next) => {
 });
 
 app.use((error, _req, res, _next) => {
-  console.error(error);
+  if (!error.status || error.status >= 500) console.error(error);
   res.status(error.status || 500).json({ error: error.status ? error.message : "Server error.", detail: process.env.NODE_ENV === "production" ? undefined : error.message });
 });
 

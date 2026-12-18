@@ -1,4 +1,4 @@
-# Inspite People System
+# Prontotech People System
 
 React + Node.js implementation of the Inspite HR portal UI shown in the supplied reference screenshots.
 
