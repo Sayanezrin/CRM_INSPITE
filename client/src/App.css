@@ -29,6 +29,7 @@
   --amber-soft: rgba(240, 181, 74, .13);
   --shadow: 0 16px 42px rgba(0, 0, 0, .55);
   --table-head: #1c1a15;
+  --main-pad: 26px;
   color: var(--ink);
   background: var(--bg);
 }
@@ -47,10 +48,10 @@ button { cursor: pointer; }
 .login-page {
   min-height: 100vh;
   display: grid;
-  grid-template-columns: minmax(460px, 1fr) 430px;
+  grid-template-columns: minmax(0, 1fr) minmax(320px, 430px);
   align-items: center;
-  gap: 64px;
-  padding: 64px 9vw;
+  gap: clamp(24px, 5vw, 64px);
+  padding: clamp(24px, 6vw, 64px) clamp(16px, 7vw, 9vw);
   background:
     radial-gradient(ellipse 60% 55% at 28% 40%, rgba(212, 166, 42, .16) 0%, rgba(212, 166, 42, .05) 45%, transparent 75%),
     radial-gradient(ellipse 40% 40% at 85% 90%, rgba(168, 121, 26, .08) 0%, transparent 70%),
@@ -348,7 +349,7 @@ button:disabled {
 
 .portal-main {
   min-width: 0;
-  padding: 26px;
+  padding: var(--main-pad);
 }
 
 .page-header {
@@ -748,7 +749,7 @@ button:disabled {
   min-height: calc(100vh - 52px);
   display: grid;
   grid-template-columns: 300px minmax(0, 1fr);
-  margin: -26px;
+  margin: calc(-1 * var(--main-pad));
   background: var(--panel);
 }
 
@@ -2160,7 +2161,7 @@ button:disabled {
 
 @media (max-width: 1180px) {
   .portal-shell { grid-template-columns: 210px minmax(0, 1fr); }
-  .dashboard-grid { grid-template-columns: 1fr; }
+  .dashboard-grid { grid-template-columns: minmax(0, 1fr); }
   .panel:has(.data-table),
   .panel:nth-child(2n + 1):last-child,
   .full-row-panel { grid-column: span 1; }
@@ -2171,7 +2172,7 @@ button:disabled {
   .profile-detail-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .bill-items-editor,
   .billing-total-strip { grid-column: span 2; }
-  .bill-item-row { grid-template-columns: minmax(160px, 1fr) minmax(180px, 1.2fr) 110px 110px 40px; }
+  .bill-item-row { grid-template-columns: minmax(0, 1fr) minmax(0, 1.2fr) 96px 96px 40px; }
   .cashbook-layout { grid-template-columns: 1fr; }
   .wide-input { grid-column: span 2; }
 }
@@ -2257,8 +2258,8 @@ button:disabled {
     padding: 0 10px;
   }
 
-  .portal-main {
-    padding: 14px;
+  :root {
+    --main-pad: 14px;
   }
 
   .page-header {
@@ -2274,7 +2275,7 @@ button:disabled {
   }
 
   .dashboard-grid {
-    grid-template-columns: 1fr;
+    grid-template-columns: minmax(0, 1fr);
     gap: 12px;
   }
 
@@ -2563,4 +2564,372 @@ button:disabled {
   letter-spacing: 0.08em;
   text-align: center;
   user-select: all;
+}
+
+/* ---- Loaders ------------------------------------------------------------ */
+
+@keyframes spin {
+  to { transform: rotate(360deg); }
+}
+
+@keyframes activity-slide {
+  0% { transform: translateX(-100%); }
+  100% { transform: translateX(350%); }
+}
+
+.spinner {
+  width: 16px;
+  height: 16px;
+  flex: 0 0 auto;
+  display: inline-block;
+  border: 2px solid rgba(212, 166, 42, .25);
+  border-top-color: var(--gold-bright);
+  border-radius: 50%;
+  animation: spin .7s linear infinite;
+}
+
+.spinner-large {
+  width: 34px;
+  height: 34px;
+  border-width: 3px;
+}
+
+.visually-hidden {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+
+/* Shown while any API request is in flight. */
+.activity-indicator {
+  position: fixed;
+  inset: 0 0 auto 0;
+  z-index: 200;
+  pointer-events: none;
+}
+
+.activity-bar {
+  height: 3px;
+  overflow: hidden;
+  background: rgba(212, 166, 42, .18);
+}
+
+.activity-bar::before {
+  content: "";
+  display: block;
+  width: 40%;
+  height: 100%;
+  border-radius: 3px;
+  background: var(--gold-gradient);
+  animation: activity-slide 1.1s ease-in-out infinite;
+}
+
+.activity-pill {
+  width: fit-content;
+  margin: 10px auto 0;
+  padding: 7px 14px;
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  border: 1px solid var(--gold-line);
+  border-radius: 999px;
+  background: var(--panel-raised);
+  color: var(--ink);
+  box-shadow: 0 10px 28px rgba(0, 0, 0, .6);
+  font-size: 13px;
+  font-weight: 700;
+}
+
+.page-loader {
+  min-height: 220px;
+  padding: 24px;
+  display: grid;
+  place-content: center;
+  justify-items: center;
+  gap: 14px;
+  color: var(--muted);
+  text-align: center;
+}
+
+.page-loader p {
+  margin: 0;
+  font-weight: 600;
+}
+
+.portal-main > .page-loader {
+  min-height: 50vh;
+}
+
+/* The button that started a request keeps its size and shows a spinner in
+   place of its label until the request finishes. */
+[data-loading="true"] {
+  position: relative;
+  pointer-events: none;
+  cursor: progress;
+  color: transparent !important;
+}
+
+[data-loading="true"] > * {
+  visibility: hidden;
+}
+
+[data-loading="true"]::after {
+  content: "";
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  width: 16px;
+  height: 16px;
+  margin: -8px 0 0 -8px;
+  border: 2px solid rgba(245, 200, 76, .3);
+  border-top-color: var(--gold-bright);
+  border-radius: 50%;
+  animation: spin .7s linear infinite;
+}
+
+.primary-button[data-loading="true"]::after {
+  border-color: rgba(11, 11, 12, .25);
+  border-top-color: var(--on-gold);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .spinner,
+  [data-loading="true"]::after { animation-duration: 1.6s; }
+  .activity-bar::before { animation: none; width: 100%; opacity: .7; }
+}
+
+/* ---- Layout refinements ------------------------------------------------- */
+
+img,
+iframe {
+  max-width: 100%;
+}
+
+.page-header {
+  flex-wrap: wrap;
+}
+
+.page-header > div:first-child {
+  min-width: 0;
+}
+
+.page-header h1 {
+  overflow-wrap: anywhere;
+}
+
+.header-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 10px;
+  margin-top: 10px;
+}
+
+.header-actions .api-status,
+.header-actions .header-alert-button {
+  margin-top: 0;
+}
+
+/* Desktop and tablet: the menu stays in place while the page scrolls. */
+@media (min-width: 901px) {
+  .sidebar {
+    position: sticky;
+    top: 0;
+    height: 100dvh;
+    overflow-y: auto;
+  }
+
+  .sidebar img {
+    max-width: 100%;
+  }
+}
+
+@media (min-width: 761px) {
+  .page-header > div:first-child {
+    flex: 1 1 280px;
+  }
+
+  .header-metrics {
+    flex: 1 1 460px;
+    grid-template-columns: repeat(auto-fit, minmax(128px, 1fr));
+  }
+
+  .finance-summary,
+  .overview-grid,
+  .task-metrics,
+  .billing-total-strip {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+
+  .table-filter-bar {
+    grid-template-columns: repeat(auto-fit, minmax(150px, 220px));
+  }
+
+  .task-board {
+    grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  }
+
+  .task-filters {
+    grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
+  }
+
+  .cashbook-report-filters {
+    grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+  }
+
+  .cashbook-report-metrics {
+    grid-template-columns: repeat(auto-fit, minmax(150px, 240px));
+  }
+}
+
+/* Narrow tablets and phones: the menu becomes a bar across the top with the
+   pages in a strip that scrolls sideways. */
+@media (max-width: 900px) {
+  .login-page {
+    grid-template-columns: minmax(0, 1fr);
+    align-content: center;
+  }
+
+  .login-copy,
+  .login-panel {
+    width: 100%;
+    max-width: 520px;
+    justify-self: center;
+  }
+
+  .portal-shell {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: auto minmax(0, 1fr);
+  }
+
+  .sidebar {
+    position: sticky;
+    top: 0;
+    z-index: 20;
+    height: auto;
+    min-width: 0;
+    flex-direction: row;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px 10px;
+    padding: 8px var(--main-pad);
+    overflow: visible;
+    border-right: 0;
+    border-bottom: 1px solid rgba(212, 166, 42, .22);
+  }
+
+  .sidebar img {
+    order: 1;
+    width: 92px;
+    padding: 0;
+    flex: 0 0 auto;
+  }
+
+  .sidebar > button {
+    order: 2;
+    margin: 0 0 0 auto;
+    min-height: 34px;
+    flex: 0 0 auto;
+    padding: 0 12px;
+  }
+
+  .sidebar nav {
+    order: 3;
+    flex: 1 1 100%;
+    min-width: 0;
+    display: flex;
+    gap: 6px;
+    overflow-x: auto;
+    scrollbar-width: none;
+  }
+
+  .sidebar nav::-webkit-scrollbar {
+    display: none;
+  }
+
+  .sidebar .nav-pill {
+    display: none;
+  }
+
+  .nav-link {
+    width: auto;
+    min-height: 34px;
+    flex: 0 0 auto;
+    padding: 0 12px;
+    white-space: nowrap;
+  }
+
+  .sidebar .active {
+    box-shadow: inset 0 -2px 0 var(--gold);
+  }
+
+  .cashbook-report-page {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .cashbook-report-sidebar {
+    border-right: 0;
+    border-bottom: 1px solid var(--line);
+  }
+}
+
+@media (max-width: 760px) {
+  .header-metrics,
+  .finance-summary,
+  .overview-grid,
+  .task-metrics,
+  .task-print-metrics,
+  .billing-total-strip {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .metric {
+    min-width: 0;
+    padding: 11px 12px;
+  }
+
+  .metric strong {
+    font-size: 17px;
+    overflow-wrap: anywhere;
+  }
+
+  .header-actions .header-alert-button {
+    flex: 1 1 auto;
+  }
+
+  .install-app-notice .icon-action {
+    grid-column: 2;
+    grid-row: 1;
+  }
+
+  .cashbook-report-header {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .cashbook-report-actions {
+    flex-wrap: wrap;
+  }
+
+  .payslip-preview-frame {
+    min-height: 0;
+    height: 70dvh;
+  }
+
+  .toast-stack {
+    right: 16px;
+    bottom: 16px;
+  }
+}
+
+@media (max-width: 380px) {
+  .header-metrics,
+  .finance-summary,
+  .overview-grid,
+  .task-metrics,
+  .billing-total-strip {
+    grid-template-columns: minmax(0, 1fr);
+  }
 }
