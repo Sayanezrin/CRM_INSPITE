@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from "react";
+import React, { createContext, useContext, useEffect, useRef, useState } from "react";
 import { jsPDF } from "jspdf";
 import brandLogoImage from "./assets/prontotech-logo.png";
 
@@ -244,23 +244,11 @@ function storeRenewedToken(response) {
 }
 
 // ---- Request activity ----
-// Every API call is counted here so the UI can show that it is working: a
-// progress bar across the top of the screen, and a spinner inside the button
-// that started the request (which also stops it being pressed twice).
+// A button that starts an API request shows a spinner in place of its label
+// until the request finishes, and ignores further presses meanwhile.
+// Background refreshes pass { silent: true } so they never mark a button.
 const ACTIVITY_TRIGGER_WINDOW_MS = 30000;
-const ACTIVITY_IDLE_DELAY_MS = 150;
-const activity = { pending: 0, active: false, trigger: null, triggerAt: 0, busy: null, idleTimer: 0, listeners: new Set() };
-
-function setActivityActive(active) {
-  if (activity.active === active) return;
-  activity.active = active;
-  activity.listeners.forEach((listener) => listener(active));
-}
-
-function subscribeToActivity(listener) {
-  activity.listeners.add(listener);
-  return () => activity.listeners.delete(listener);
-}
+const activity = { pending: 0, trigger: null, triggerAt: 0, busy: null, idleTimer: 0 };
 
 function rememberActivityTrigger(element) {
   if (!element) return;
@@ -276,7 +264,8 @@ function releaseBusyTrigger() {
   activity.busy = null;
 }
 
-function beginRequest() {
+function beginRequest(silent) {
+  if (silent) return;
   window.clearTimeout(activity.idleTimer);
   activity.pending += 1;
   const trigger = activity.trigger;
@@ -285,38 +274,36 @@ function beginRequest() {
     trigger.setAttribute("aria-busy", "true");
     activity.busy = trigger;
   }
-  setActivityActive(true);
 }
 
-function endRequest() {
+function endRequest(silent) {
+  if (silent) return;
   activity.pending = Math.max(0, activity.pending - 1);
   if (activity.pending > 0) return;
-  // Requests often run back to back (save, then reload); wait a moment so the
-  // loader does not flicker between them.
+  // Requests often run back to back (save, then upload); wait a moment so the
+  // spinner does not flicker between them.
   window.clearTimeout(activity.idleTimer);
   activity.idleTimer = window.setTimeout(() => {
-    if (activity.pending > 0) return;
-    releaseBusyTrigger();
-    setActivityActive(false);
-  }, ACTIVITY_IDLE_DELAY_MS);
+    if (activity.pending === 0) releaseBusyTrigger();
+  }, 150);
 }
 
-async function trackRequest(work) {
-  beginRequest();
+async function trackRequest(work, silent = false) {
+  beginRequest(silent);
   try {
     return await work();
   } finally {
-    endRequest();
+    endRequest(silent);
   }
 }
 
 if (typeof document !== "undefined") {
-  const pressable = "button, [role='button'], a.table-action, a.primary-button, a.secondary-button";
+  // Menu links only switch screens; their data loads inside the screen itself.
+  const pressable = "button:not(.nav-link), [role='button'], a.table-action, a.primary-button, a.secondary-button";
   document.addEventListener("click", (event) => {
     const element = event.target instanceof Element ? event.target.closest(pressable) : null;
     if (!element) return;
     if (element.getAttribute("data-loading") === "true") {
-      // Already working on this press: ignore repeats (including Enter key submits).
       event.preventDefault();
       event.stopPropagation();
       return;
@@ -330,23 +317,26 @@ if (typeof document !== "undefined") {
   }, true);
 }
 
-function ActivityIndicator() {
-  const [active, setActive] = useState(activity.active);
-  const [slow, setSlow] = useState(false);
-  useEffect(() => subscribeToActivity(setActive), []);
-  useEffect(() => {
-    if (!active) {
-      setSlow(false);
-      return undefined;
-    }
-    const timer = window.setTimeout(() => setSlow(true), 600);
-    return () => window.clearTimeout(timer);
-  }, [active]);
-  if (!active) return null;
+// True while the current screen's data is being fetched from the server.
+const DataLoadingContext = createContext(false);
+
+function useDataLoading() {
+  return useContext(DataLoadingContext);
+}
+
+// Empty-state for a table or list: shows a loader in its place while the
+// data is still being fetched, and the message once it is known to be empty.
+function EmptyState({ children, loading }) {
+  const screenLoading = useDataLoading();
+  if (loading ?? screenLoading) return <TableLoader />;
+  return <p className="empty-note">{children}</p>;
+}
+
+function TableLoader({ label = "Loading…" }) {
   return (
-    <div className="activity-indicator no-print" role="status" aria-live="polite">
-      <div className="activity-bar" />
-      {slow ? <div className="activity-pill"><span className="spinner" aria-hidden="true" />Loading…</div> : <span className="visually-hidden">Loading…</span>}
+    <div className="table-loader" role="status" aria-live="polite">
+      <span className="spinner" aria-hidden="true" />
+      <span>{label}</span>
     </div>
   );
 }
@@ -360,8 +350,8 @@ function PageLoader({ label = "Loading…" }) {
   );
 }
 
-function apiJson(path, options = {}) {
-  return trackRequest(() => requestJson(path, options));
+function apiJson(path, { silent = false, ...options } = {}) {
+  return trackRequest(() => requestJson(path, options), silent);
 }
 
 function apiFile(path) {
@@ -1066,6 +1056,13 @@ function App() {
   const [apiStatus, setApiStatus] = useState("connecting");
   const [installPrompt, setInstallPrompt] = useState(null);
   const [initialLoading, setInitialLoading] = useState(false);
+  const [screenLoads, setScreenLoads] = useState(0);
+  // Fetches that a screen waits on (first load, opening Attendance) show
+  // loaders inside that screen's tables; refreshes after a save do not.
+  const loadScreenData = () => {
+    setScreenLoads((count) => count + 1);
+    return refreshPortalState().finally(() => setScreenLoads((count) => Math.max(0, count - 1)));
+  };
   const healthFailuresRef = useRef(0);
   const healthRetryCountRef = useRef(0);
 
@@ -1108,7 +1105,7 @@ function App() {
       return null;
     });
 
-  const refreshSharedAttendance = () => apiJson("/api/public/attendance")
+  const refreshSharedAttendance = () => apiJson("/api/public/attendance", { silent: true })
     .then((payload) => {
       if (!hasAttendanceData(payload)) return null;
       const nextPayload = mergeSharedAttendance(readState(), payload);
@@ -1125,10 +1122,10 @@ function App() {
       return nextPayload;
   };
 
-  const refreshEmployeeProfile = () => apiJson("/api/portal/me")
+  const refreshEmployeeProfile = () => apiJson("/api/portal/me", { silent: true })
     .then(applyEmployeeProfilePayload);
 
-  const refreshCashbook = () => apiJson("/api/cashbook")
+  const refreshCashbook = () => apiJson("/api/cashbook", { silent: true })
     .then((payload) => {
       const cashbook = Array.isArray(payload) ? payload : payload?.entries;
       if (!Array.isArray(cashbook)) return null;
@@ -1163,12 +1160,12 @@ function App() {
       return nextPayload;
     };
 
-    return apiJson("/api/portal")
+    return apiJson("/api/portal", { silent: true })
       .then((payload) => {
         if (!hasPortalData(payload)) return null;
         const hasSharedEmployees = Array.isArray(payload.employees) && payload.employees.length > 0;
         if (session?.role === "admin" && !hasSharedEmployees) {
-          return apiJson("/api/portal/recover")
+          return apiJson("/api/portal/recover", { silent: true })
             .then((recoveredPayload) => hasPortalData(recoveredPayload) ? applyPortalPayload(recoveredPayload) : applyPortalPayload(payload))
             .catch(() => applyPortalPayload(payload));
         }
@@ -1203,7 +1200,7 @@ function App() {
 
     refreshBackendHealth();
     setInitialLoading(true);
-    refreshPortalState().finally(() => {
+    loadScreenData().finally(() => {
       if (!cancelled) setInitialLoading(false);
     });
     return () => {
@@ -1213,7 +1210,7 @@ function App() {
 
   useEffect(() => {
     if (!session?.token || activePage !== "attendance") return;
-    refreshPortalState();
+    loadScreenData();
   }, [activePage, session?.token]);
 
   useEffect(() => {
@@ -1564,11 +1561,11 @@ function App() {
   };
 
   if (!session) {
-    return <><LoginScreen store={store} onLogin={(nextSession) => { writeSession(nextSession); setSession(nextSession); setActivePage("home"); }} /><ToastHost /><ActivityIndicator /></>;
+    return <><LoginScreen store={store} onLogin={(nextSession) => { writeSession(nextSession); setSession(nextSession); setActivePage("home"); }} /><ToastHost /></>;
   }
 
   if (session.mustChangePassword) {
-    return <><PasswordChangeScreen session={session} onChanged={(nextSession) => { writeSession(nextSession); setSession(nextSession); setActivePage("home"); }} onLogout={signOut} /><ToastHost /><ActivityIndicator /></>;
+    return <><PasswordChangeScreen session={session} onChanged={(nextSession) => { writeSession(nextSession); setSession(nextSession); setActivePage("home"); }} onLogout={signOut} /><ToastHost /></>;
   }
 
   // Nothing cached yet for this sign-in: show a loader rather than empty screens.
@@ -1577,13 +1574,14 @@ function App() {
   return (
     <div className={`portal-shell ${activePage === "cashbook" ? "cashbook-workspace" : ""}`.trim()}>
       <Sidebar session={session} activePage={activePage} onPageChange={setActivePage} onLogout={signOut} />
-      <main className="portal-main">
+      <main className="portal-main" data-loading-screen={screenLoads > 0 ? "true" : undefined}>
         <Header session={session} store={store} activePage={activePage} apiStatus={apiStatus} />
         {session.role === "employee" && <InstallAppNotice installPrompt={installPrompt} onPromptUsed={() => setInstallPrompt(null)} />}
+        <DataLoadingContext.Provider value={screenLoads > 0}>
         {showInitialLoader ? <PageLoader label="Loading your workspace…" /> : <RolePage session={session} activePage={activePage} store={store} commit={commit} commitAttendance={commitAttendance} deleteAttendance={deleteAttendance} saveCashbookEntry={saveCashbookEntry} deleteCashbookEntry={deleteCashbookEntry} saveLeaveRequest={saveLeaveRequest} updateLeaveStatus={updateLeaveStatus} deleteLeaveRequest={deleteLeaveRequest} deleteEmployeeProfile={deleteEmployeeProfile} addLoginAccess={addLoginAccess} deleteLoginAccess={deleteLoginAccess} saveEmployeeProfile={saveEmployeeProfile} onEmployeeProfileLoaded={applyEmployeeProfilePayload} apiStatus={apiStatus} />}
+        </DataLoadingContext.Provider>
       </main>
       <ToastHost />
-      <ActivityIndicator />
     </div>
   );
 }
@@ -2368,7 +2366,7 @@ function TaskBoard({ tasks, employees, canMove, canDelete, showEmployee, onMove,
                   {canDelete ? <button type="button" className="icon-action danger" title="Delete task" onClick={() => onDelete(task.id)}>x</button> : null}
                 </div>
               </article>
-            )) : <p className="empty-note">No tasks here.</p>}
+            )) : <EmptyState>No tasks here.</EmptyState>}
           </div>
         </section>
       ))}
@@ -2657,7 +2655,7 @@ function PayslipManagerPage({ store, commit, createdBy, canVerify = false }) {
 
 function PayslipTable({ payslips, canManage = false, canVerify = false, onEdit, onDelete, onVerify }) {
   const [preview, setPreview] = useState(null);
-  if (!payslips.length) return <p className="empty-note">No payslips have been issued yet.</p>;
+  if (!payslips.length) return <EmptyState>No payslips have been issued yet.</EmptyState>;
   return <><div className="payslip-records-scroll"><div className="data-table payslip-records"><div className="data-head"><span>Employee</span><span>Month</span><span>Net Pay</span><span>Issued By</span><span>Verification</span><span>Actions</span></div>{payslips.map((payslip) => <div className="data-row" key={payslip.id}><span>{payslip.employeeName}</span><span>{payslipMonthLabel(payslip.month)}</span><span>{moneyInr(payslipNetAmount(payslip))}</span><span>{payslip.createdBy || "--"}</span><span><span className={`verification-badge ${payslip.verified ? "verified" : "pending"}`}>{payslip.verified ? "Verified" : "Pending"}</span></span><span className="payslip-actions"><button type="button" className="secondary-button" onClick={() => setPreview(payslip)}>Preview</button><button type="button" className="secondary-button" onClick={() => downloadPayslip(payslip)}>Download</button>{canVerify && !payslip.verified ? <button type="button" className="table-action verify-action" onClick={() => onVerify(payslip.id)}>✓ Verify</button> : null}{canManage ? <><button type="button" className="table-action" onClick={() => onEdit(payslip)}>Edit</button><button type="button" className="table-action danger-text" onClick={() => onDelete(payslip.id)}>Delete</button></> : null}</span></div>)}</div></div>{preview ? <div className="receipt-modal-backdrop" role="presentation" onClick={() => setPreview(null)}><section className="receipt-modal payslip-preview-modal" role="dialog" aria-modal="true" aria-label="Payslip preview" onClick={(event) => event.stopPropagation()}><header><div><h2>Payslip Preview</h2><p>{preview.employeeName} · {payslipMonthLabel(preview.month)}</p></div><button className="icon-action" type="button" aria-label="Close preview" onClick={() => setPreview(null)}>×</button></header><div className="receipt-preview-frame payslip-preview-frame"><iframe title={`Payslip for ${preview.employeeName}`} srcDoc={payslipHtml(preview)} /></div><div className="modal-form-actions"><button type="button" className="secondary-button" onClick={() => downloadPayslip(preview)}>Download</button><button type="button" className="primary-button" onClick={() => setPreview(null)}>Close</button></div></section></div> : null}</>;
 }
 
@@ -2970,19 +2968,22 @@ function CashbookPage({ store, createdBy, onSaveEntry, onDeleteEntry }) {
   const [pageData, setPageData] = useState(null);
   const [pageError, setPageError] = useState("");
   const [reloadKey, setReloadKey] = useState(0);
+  const [pageLoading, setPageLoading] = useState(false);
   const [billPreview, setBillPreview] = useState(null);
 
   useEffect(() => {
     let active = true;
     const search = new URLSearchParams({ limit: "1000" });
     if (visibleMonth) search.set("month", visibleMonth);
-    apiJson(`/api/cashbook?${search.toString()}`)
+    setPageLoading(true);
+    apiJson(`/api/cashbook?${search.toString()}`, { silent: true })
       .then((payload) => {
         if (!active || !payload || !Array.isArray(payload.entries)) return;
         setPageData(payload);
         setPageError("");
       })
-      .catch(() => active && setPageError("Cashbook entries could not be loaded."));
+      .catch(() => active && setPageError("Cashbook entries could not be loaded."))
+      .finally(() => active && setPageLoading(false));
     return () => { active = false; };
   }, [visibleMonth, reloadKey]);
 
@@ -3136,12 +3137,12 @@ function CashbookPage({ store, createdBy, onSaveEntry, onDeleteEntry }) {
         <div className="cashbook-totals"><span>Visible entries: {filteredEntries.length}</span><strong className="cash-in">In {moneyInr(visibleTotals.in)}</strong><strong className="cash-out">Out {moneyInr(visibleTotals.out)}</strong></div>
         {pageError ? <p className="empty-note">{pageError}</p> : null}
         <div className="cashbook-layout">
-          <div className="cashbook-list">
+          <div className="cashbook-list" data-refreshing={pageLoading && pageData ? "true" : undefined}>
             {filteredEntries.length ? filteredEntries.map((item) => <article className="cashbook-entry" key={item.id}>
               <div><strong>{item.description}</strong><span>{billDate(item.date)} · {item.paymentMode}{item.attachment?.dataUrl ? " · Bill attached" : ""}</span></div>
               <strong className={item.type === "In" ? "cash-in" : "cash-out"}>{item.type === "In" ? "+" : "−"}{moneyInr(item.amount)}</strong>
               <div className="cashbook-entry-actions"><button className="table-action" type="button" onClick={() => editEntry(item)}>Edit</button>{item.attachment?.name ? <button className="table-action" type="button" onClick={() => viewBill(item)}>View Bill</button> : null}<button className="icon-action danger" type="button" title="Delete transaction" onClick={() => deleteEntry(item.id)}>×</button></div>
-            </article>) : !pageData && !pageError ? <PageLoader label="Loading cashbook…" /> : <p className="empty-note">No cashbook transactions found.</p>}
+            </article>) : <EmptyState loading={!pageData && !pageError}>No cashbook transactions found.</EmptyState>}
           </div>
           <form className="cashbook-entry-form" onSubmit={addEntry}>
             <h3>{editingEntryId ? "Edit transaction" : "Add transaction"}</h3>
@@ -3338,6 +3339,7 @@ function BillingPage({ store, commit, createdBy }) {
   const editBill = (record) => {
     setBill({ ...blankBill(store), ...record, items: record.items?.length ? record.items : defaultBillItems });
     window.scrollTo({ top: 0, behavior: "smooth" });
+    document.querySelector(".portal-main")?.scrollTo({ top: 0, behavior: "smooth" });
   };
   const deleteBill = async (billId) => {
     if (!window.confirm("Delete this bill from the billing records?")) return;
@@ -3421,7 +3423,7 @@ function BillingPage({ store, commit, createdBy }) {
                 </span>
               </div>
             );
-          }) : <p className="empty-note">No bills yet.</p>}
+          }) : <EmptyState>No bills yet.</EmptyState>}
         </div>
       </Panel>
       {previewBill ? <BillPreviewModal bill={previewBill} onClose={() => setPreviewBill(null)} /> : null}
@@ -3539,7 +3541,7 @@ function LoginAccessTable({ logins, commit, onDeleteLogin, className = "" }) {
     }
   };
 
-  if (!logins.length) return <Panel title="Login Access" className={className}><p className="empty-note">No login access added yet.</p></Panel>;
+  if (!logins.length) return <Panel title="Login Access" className={className}><EmptyState>No login access added yet.</EmptyState></Panel>;
 
   return (
     <Panel title="Login Access" className={className}>
@@ -4235,7 +4237,7 @@ function EmployeeTable({ employees, commit, onSaveEmployee, onDeleteEmployee, ca
             </div>
           ))}
         </div>
-      ) : <p className="empty-note">No employees yet.</p>}
+      ) : <EmptyState>No employees yet.</EmptyState>}
       {editingEmployee ? (
         <EmployeeEditModal
           employee={editingEmployee}
@@ -4399,7 +4401,7 @@ function ExpenseTable({ expenses, title = "Expense Records", className = "" }) {
   if (!expenses.length) {
     return (
       <Panel title={title} className={className}>
-        <p className="empty-note">No records yet.</p>
+        <EmptyState>No records yet.</EmptyState>
       </Panel>
     );
   }
@@ -4436,7 +4438,7 @@ function ExpenseTable({ expenses, title = "Expense Records", className = "" }) {
             </div>
           ))}
         </div>
-      ) : <p className="empty-note">No records match the selected date filters.</p>}
+      ) : <EmptyState>No records match the selected date filters.</EmptyState>}
       {receiptPreview && (
         <ReceiptPreviewModal receipt={receiptPreview.receipt} ownerId={receiptPreview.ownerId} onClose={() => setReceiptPreview(null)} />
       )}
@@ -4455,7 +4457,7 @@ function useAttachmentFile(file, kind, ownerId) {
     }
     if (!file?.stored || !ownerId) return undefined;
     let cancelled = false;
-    apiJson(`/api/attachments/${kind}/${encodeURIComponent(ownerId)}`)
+    apiJson(`/api/attachments/${kind}/${encodeURIComponent(ownerId)}`, { silent: true })
       .then((payload) => { if (!cancelled) setLoaded({ ...file, ...payload }); })
       .catch((loadError) => { if (!cancelled) setError(loadError.message || "The file could not be loaded."); });
     return () => { cancelled = true; };
@@ -4604,7 +4606,7 @@ function AttendanceTable({ attendance, employees = [], title = "Attendance Recor
                 </button>
               </span>
             </div>
-          )) : <p className="empty-note">No records yet.</p>}
+          )) : <EmptyState>No records yet.</EmptyState>}
         </div>
       ) : (
         <DataTable rows={attendanceRows} columns={["employeeId", "employeeName", "date", "status", "checkIn", "checkOut"]} className="attendance-records" />
@@ -4898,7 +4900,7 @@ function MonthlyAttendancePayrollReport({ employees, attendance, leaves }) {
       <p className="empty-note">Includes approved leave for the selected month. Salary amounts are shown for payroll review and do not modify payslips.</p>
       <div className="data-table attendance-payroll-report">
         <div className="data-head"><span>Employee</span><span>Monthly Salary</span><span>Attendance</span><span>WFH</span><span>Approved Leave</span><span>Payroll Days</span><span>Unrecorded</span></div>
-        {rows.length ? rows.map((row) => <div className="data-row" key={row.id}><span>{row.employeeName}<small>{row.department}</small></span><span>{moneyInr(row.monthlySalary)}</span><span>{row.attendanceDays}</span><span>{row.workFromHomeDays}</span><span>{row.approvedLeaveDays}</span><span>{row.payrollDays}/{row.calendarDays}</span><span>{row.unrecordedDays}</span></div>) : <p className="empty-note">No employees or attendance records found for this month.</p>}
+        {rows.length ? rows.map((row) => <div className="data-row" key={row.id}><span>{row.employeeName}<small>{row.department}</small></span><span>{moneyInr(row.monthlySalary)}</span><span>{row.attendanceDays}</span><span>{row.workFromHomeDays}</span><span>{row.approvedLeaveDays}</span><span>{row.payrollDays}/{row.calendarDays}</span><span>{row.unrecordedDays}</span></div>) : <EmptyState>No employees or attendance records found for this month.</EmptyState>}
       </div>
     </Panel>
   );
@@ -5169,7 +5171,7 @@ function FinancePanel({ store, commit, canManage = false, canExport = false, cla
 
 function FinanceRegisterTable({ rows, onEdit, onDelete }) {
   const columns = [...financeExportColumns, { key: "action", label: "Action" }];
-  if (!rows.length) return <p className="empty-note">No records yet.</p>;
+  if (!rows.length) return <EmptyState>No records yet.</EmptyState>;
 
   return (
     <div className="data-table finance-records">
@@ -5337,7 +5339,7 @@ function ApprovalPanel({ title, items, kind, commit, onLeaveStatusChange, classN
             </div>
             <div className="approval-actions"><Status status={item.status} /><button onClick={() => updateStatus(item.id, "Approved")} disabled={item.status === "Approved"}>Approve</button><button onClick={() => updateStatus(item.id, "Rejected")} disabled={item.status === "Rejected"}>Reject</button>{kind === "expenses" ? <button className="icon-action danger" type="button" aria-label={`Delete expense for ${item.employeeName}`} title="Delete expense" onClick={() => removeExpense(item.id)}><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 6h18" /><path d="M8 6V4h8v2" /><path d="M19 6l-1 14H6L5 6" /><path d="M10 11v5" /><path d="M14 11v5" /></svg></button> : null}</div>
           </article>
-        )) : <p className="empty-note">No records yet.</p>}
+        )) : <EmptyState>No records yet.</EmptyState>}
       </div>
     </Panel>
   );
@@ -5348,7 +5350,7 @@ function Status({ status }) {
 }
 
 function DataTable({ rows, columns, className = "" }) {
-  if (!rows.length) return <p className="empty-note">No records yet.</p>;
+  if (!rows.length) return <EmptyState>No records yet.</EmptyState>;
   const resolvedColumns = columns.map((column) => (
     typeof column === "string" ? { key: column, label: column } : column
   ));
