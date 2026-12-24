@@ -1865,7 +1865,7 @@ function AdminPage({ activePage, store, commit, commitAttendance, deleteAttendan
   if (activePage === "cashbook") return <CashbookPage store={store} createdBy="Admin" onSaveEntry={saveCashbookEntry} onDeleteEntry={deleteCashbookEntry} />;
   if (activePage === "tasks") return <TaskManagerPage store={store} commit={commit} session={session} apiStatus={apiStatus} />;
   if (activePage === "payslips") return <PayslipManagerPage store={store} commit={commit} createdBy="Admin" canVerify />;
-  if (activePage === "leave") return <DashboardGrid><ApprovalPanel title="Leave Applications" items={store.leaves} kind="leaves" commit={commit} onLeaveStatusChange={updateLeaveStatus} /><LeaveTable leaves={store.leaves} /></DashboardGrid>;
+  if (activePage === "leave") return <DashboardGrid><ApprovalPanel title="Leave Applications" items={store.leaves} kind="leaves" commit={commit} onLeaveStatusChange={updateLeaveStatus} className="full-row-panel" /><LeaveTable leaves={store.leaves} /></DashboardGrid>;
   if (activePage === "expenses") return <DashboardGrid><AdminExpenseFormPanel store={store} commit={commit} /><ApprovalPanel title="Expense Approvals" items={store.expenses} kind="expenses" commit={commit} className="full-row-panel" /><ExpenseTable expenses={store.expenses} className="full-row-panel" /></DashboardGrid>;
   if (activePage === "attendance") return <AttendancePage store={store} commit={commit} commitAttendance={commitAttendance} deleteAttendance={deleteAttendance} session={session} />;
   return <AdminHome store={store} commit={commit} onLeaveStatusChange={updateLeaveStatus} />;
@@ -1873,7 +1873,7 @@ function AdminPage({ activePage, store, commit, commitAttendance, deleteAttendan
 
 function HrPage({ activePage, store, commit, commitAttendance, deleteAttendance, saveCashbookEntry, deleteCashbookEntry, updateLeaveStatus, saveEmployeeProfile, session, apiStatus }) {
   if (activePage === "employees") return <DashboardGrid><EmployeeTable employees={store.employees} commit={commit} onSaveEmployee={saveEmployeeProfile} canEdit /></DashboardGrid>;
-  if (activePage === "leave") return <DashboardGrid><ApprovalPanel title="Leave Applications" items={store.leaves} kind="leaves" commit={commit} onLeaveStatusChange={updateLeaveStatus} /><LeaveTable leaves={store.leaves} /></DashboardGrid>;
+  if (activePage === "leave") return <DashboardGrid><ApprovalPanel title="Leave Applications" items={store.leaves} kind="leaves" commit={commit} onLeaveStatusChange={updateLeaveStatus} className="full-row-panel" /><LeaveTable leaves={store.leaves} /></DashboardGrid>;
   if (activePage === "expenses") return <DashboardGrid><ApprovalPanel title="Expense Approval Queue" items={store.expenses} kind="expenses" commit={commit} /><ExpenseTable expenses={store.expenses} /></DashboardGrid>;
   if (activePage === "attendance") return <AttendancePage store={store} commit={commit} commitAttendance={commitAttendance} deleteAttendance={deleteAttendance} session={session} />;
   if (activePage === "finance") return <DashboardGrid><AdminExpenseFormPanel store={store} commit={commit} createdBy="HR" title="Add Debit Expense" /><FinancePanel store={store} canExport className="full-row-panel" /></DashboardGrid>;
@@ -4382,11 +4382,37 @@ function LedgerTable({ store, className = "" }) {
 function LeaveTable({ leaves, title = "Leave Records", onDelete }) {
   const columns = ["id", "employeeName", "type", "duration", "from", "to", "reason", "status"];
   if (onDelete) columns.push({ key: "action", label: "Action", render: (leave) => leave.status === "Pending" ? <button className="icon-action danger" type="button" aria-label="Withdraw leave request" title="Withdraw leave request" onClick={() => onDelete(leave.id)}><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 6h18" /><path d="M8 6V4h8v2" /><path d="M19 6l-1 14H6L5 6" /><path d="M10 11v5" /><path d="M14 11v5" /></svg></button> : "--" });
+  const [selectedMonth, setSelectedMonth] = useState("");
+  // A leave belongs to every month its From–To range touches.
+  const filteredLeaves = leaves.filter((leave) => isLeaveInMonth(leave, selectedMonth));
+
+  if (!leaves.length) {
+    return (
+      <Panel title={title} className="full-row-panel">
+        <EmptyState>No records yet.</EmptyState>
+      </Panel>
+    );
+  }
+
   return (
-    <Panel title={title}>
-      <DataTable rows={leaves} columns={columns} className={onDelete ? "leave-records" : ""} />
+    <Panel title={title} className="full-row-panel">
+      <div className="table-filter-bar">
+        <label>Month<input type="month" value={selectedMonth} onChange={(event) => setSelectedMonth(event.target.value)} /></label>
+        <button type="button" className="secondary-button" onClick={() => setSelectedMonth("")} disabled={!selectedMonth}>Clear</button>
+      </div>
+      {filteredLeaves.length
+        ? <DataTable rows={filteredLeaves} columns={columns} className={onDelete ? "leave-records" : ""} />
+        : <EmptyState>No leave records in {attendanceMonthLabel(selectedMonth)}.</EmptyState>}
     </Panel>
   );
+}
+
+function isLeaveInMonth(leave, month) {
+  if (!month) return true;
+  const start = dateInputValue(leave.from || leave.appliedAt).slice(0, 7);
+  const end = dateInputValue(leave.to || leave.from || leave.appliedAt).slice(0, 7);
+  if (!start) return false;
+  return start <= month && month <= (end || start);
 }
 
 function ExpenseTable({ expenses, title = "Expense Records", className = "" }) {
